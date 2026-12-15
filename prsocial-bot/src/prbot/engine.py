@@ -421,13 +421,20 @@ class Engine:
                     detail="the card of the task did not open",
                 )
                 return "skipped"
-            self.prs.page.wait_for_timeout(1000)
+            self.prs.page.wait_for_timeout(800)
             picked = (card.get("handles") or [""])[0].lstrip("@")
-            # First ensure the task is started so the link and account details appear just like in the user's video flow
-            self.prs.start_task(target=picked, card_id=card.get("id", ""))
-            self.prs.page.wait_for_timeout(1200)
 
-            if not self.prs.card_open(picked) and not self.prs.has_confirm_button():
+            if (
+                not self.prs.card_open()
+                and not self.prs._modal_open()
+                and not self.prs.has_start_button(card.get("id", ""))
+                and not self.prs.has_confirm_button()
+            ):
+                hold = self.prs.follow_review_hold()
+                if hold:
+                    log.warning("pr.social: follow verification hold (%s) - pausing to let review finish", hold)
+                    self.prs.close_modal()
+                    return "follow_review_wait"
                 log.warning("the card of %s is not on the screen, skipping the task", picked)
                 self.ledger.record(
                     "skipped", network="instagram", action="follow+like", target=picked,
@@ -454,7 +461,7 @@ class Engine:
             steps = {}
             for attempt in range(max_refusals + 1):
                 if not self.prs.start_task(target=picked, card_id=card.get("id", "")):
-                    log.info("task already started, continuing with the open task")
+                    log.info("task already started or start button unavailable, checking open panel")
                 if self.prs.task_blocked():
                     # the platform refuses a second task while one is not finished
                     log.warning("the platform holds the task back, another task is still open")
@@ -467,21 +474,17 @@ class Engine:
                     self.prs.close_modal()
                     return "skipped"
 
-                # the link of the task shows up a moment after the start
+                # the link and "التحقق من متابعتي" appear a moment after pressing بدء
                 task_started = False
                 deadline = time.time() + 20
                 while time.time() < deadline:
                     steps = self.prs.read_steps(card.get("id", ""))
-                    if steps.get("follow_url") or steps.get("post_url"):
+                    if steps.get("follow_url") or steps.get("post_url") or self.prs.has_confirm_button():
                         task_started = True
                         break
-                    if self.prs.has_confirm_button():
-                        task_started = True
+                    if self.prs.refusal_message() or self.prs.follow_review_hold():
                         break
-                    shown = str(steps.get("target") or "").lower().lstrip("@")
-                    if shown and shown != picked.lower():
-                        break
-                    time.sleep(3)
+                    time.sleep(2)
                 if task_started:
                     break
 
@@ -558,6 +561,12 @@ class Engine:
 
             follow_url = steps.get("follow_url") or ""
             post_url = steps.get("post_url") or ""
+            if not follow_url and not post_url:
+                # The site may display only a truncated label (www.instagram.c...)
+                # with a clickable box/arrow (↗); click it to open/capture the URL.
+                opened = self.prs.open_task_link(self.context, target=target)
+                follow_url = opened.get("follow_url") or follow_url
+                post_url = opened.get("post_url") or post_url
             if not follow_url and not post_url and target:
                 follow_url = "%s/%s/" % (self.ig_base, target)
 

@@ -37,8 +37,9 @@ JS_PANEL_OPEN = """
   const vis = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
   const wanted = (handle || '').toLowerCase().replace(/^@/, '');
   if (wanted) {
-    // the open card has to be the card of the task we picked
-    const mine = Array.from(document.querySelectorAll('div.tk')).filter(
+    // the open card may live inside div.tk or a modal/sheet container (.ov-box, [role="dialog"], etc.)
+    const containers = Array.from(document.querySelectorAll('div.tk, .ov-box, [role="dialog"], .modal, [class*="modal"], [class*="sheet"]'));
+    const mine = containers.filter(
       (p) => vis(p) && (p.innerText || '').toLowerCase().indexOf('@' + wanted) > -1
     );
     if (!mine.length) return false;
@@ -47,10 +48,10 @@ JS_PANEL_OPEN = """
   if (steps.length) return true;
   const checks = Array.from(document.querySelectorAll('[data-go="apicheck"]')).filter(vis);
   if (checks.length) return true;
-  const starts = Array.from(document.querySelectorAll('button')).filter(
-    (b) => vis(b) && /^\s*(بدء|ابدأ|إبدأ|start)/i.test(b.innerText || '')
+  const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(
+    (b) => vis(b) && /^\s*(بدء|ابدأ|إبدأ|start|التحقق من متابعتي|verify my follow)/i.test(b.innerText || '')
   );
-  return starts.length > 0;
+  return btns.length > 0;
 }
 """
 
@@ -246,14 +247,27 @@ class PRSocial:
     def start_task(self, target: str = "", card_id: str = "") -> bool:
         """Press the 'start' button of the card we picked.
 
-        The task list shows a start button on every card, so the button is
-        looked up inside our own card first and the account it belongs to is
-        used as a second guard.
+        If the task is already started (verify button or 'قيد التنفيذ' is
+        visible), returns True without wasting time looking for 'بدء'.
         """
-        sleep_jitter(0.7, 1.4)
-        info = self.modal_info()
+        sleep_jitter(0.5, 1.0)
+        if self.has_confirm_button():
+            log.info("pr.social: verify button already visible, task already started")
+            return True
+        info = self.modal_info(card_id)
+        if re.search(r"(قيد التنفيذ|جاري التنفيذ|in progress|started)", info.get("text", ""), re.I) and not self.has_start_button(card_id):
+            log.info("pr.social: task already in progress")
+            return True
         candidates = []
-        for btn in self._task_buttons(card_id):
+        # Prefer buttons inside the open modal/panel before falling back to the list row or page
+        panel_btns = []
+        try:
+            panel_loc = self.page.locator(".ov-box, [role='dialog'], div.tk, .modal, [class*='sheet']")
+            if panel_loc.count():
+                panel_btns = panel_loc.locator("button, a[role=button]").all()[:40]
+        except Exception:  # noqa: BLE001
+            panel_btns = []
+        for btn in (panel_btns or self._task_buttons(card_id)):
             try:
                 if not btn.is_visible():
                     continue
@@ -354,6 +368,84 @@ class PRSocial:
             "remaining_n": _num(info.get("remaining", "")),
             "links": links,
         }
+
+    def open_task_link(self, context, target: str = "") -> dict[str, str]:
+        """Click the task link box / arrow (↗) inside the open panel to capture the real URL."""
+        out = {"follow_url": "", "post_url": ""}
+        selectors = [
+            ".ov-box .stp a, .ov-box .lrow a, [role='dialog'] .stp a, [role='dialog'] .lrow a, div.tk .stp a, div.tk .lrow a",
+            ".ov-box .lrow button, .ov-box .stp button, [role='dialog'] .lrow button, div.tk .lrow button",
+            ".ov-box .lrow, [role='dialog'] .lrow, div.tk .lrow",
+            ".ov-box .stp :is(a, button, [role='button']), [role='dialog'] .stp :is(a, button, [role='button']), div.tk .stp :is(a, button, [role='button'])",
+            ".ov-box :is(a, button, [role='button'], div):has-text('instagram.c'), [role='dialog'] :is(a, button, [role='button'], div):has-text('instagram.c'), div.tk :is(a, button, [role='button'], div):has-text('instagram.c')",
+        ]
+        candidate = None
+        for sel in selectors:
+            try:
+                loc = self.page.locator(sel)
+                cnt = min(loc.count(), 12)
+                for idx in range(cnt):
+                    el = loc.nth(idx)
+                    if not el.is_visible():
+                        continue
+                    txt = (el.inner_text() or "").strip()
+                    aria = (el.get_attribute("aria-label") or "").strip()
+                    dgo = (el.get_attribute("data-go") or "").strip()
+                    if re.search(r"(copy|نسخ|إلغاء|cancel|لا يعمل|report|التحقق|verify|بدء|start)", f"{txt} {aria} {dgo}", re.I):
+                        continue
+                    # Skip copy-icon-only button if it has no instagram text and looks like a small copy control
+                    if not txt and el.locator("svg").count() and "copy" in (el.get_attribute("class") or "").lower():
+                        continue
+                    candidate = el
+                    break
+                if candidate is not None:
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+
+        if candidate is None:
+            return out
+
+        before_pages = list(context.pages)
+        before_url = self.page.url
+        opened_url = ""
+        popup = None
+        try:
+            with context.expect_page(timeout=5000) as page_info:
+                click_safe(candidate, timeout_ms=5000)
+            popup = page_info.value
+            try:
+                popup.wait_for_load_state("domcontentloaded", timeout=8000)
+            except Exception:  # noqa: BLE001
+                pass
+            opened_url = popup.url or ""
+        except Exception:  # noqa: BLE001
+            # Fallback if it opened asynchronously or navigated the current tab
+            self.page.wait_for_timeout(1200)
+            after_pages = [pg for pg in context.pages if pg not in before_pages]
+            if after_pages:
+                popup = after_pages[-1]
+                opened_url = popup.url or ""
+            elif self.page.url != before_url:
+                opened_url = self.page.url or ""
+                try:
+                    self.page.go_back(wait_until="domcontentloaded")
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            if popup is not None and popup != self.page:
+                try:
+                    popup.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if opened_url and "pr.social" not in opened_url.lower():
+            log.info("pr.social: opened task link -> %s", opened_url)
+            if POST_URL_RE.search(opened_url):
+                out["post_url"] = opened_url
+            else:
+                out["follow_url"] = opened_url
+        return out
 
     # ---------------- my-tasks (history + the task left in progress) ----------------
     def open_my_tasks(self) -> bool:
@@ -555,6 +647,14 @@ class PRSocial:
         """True when the "verify my follow" button is on the screen."""
         try:
             btn = self.page.locator("[data-go='apicheck']").first
+            if btn.count() and btn.is_visible():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            btn = self.page.locator("button, [role='button']").filter(
+                has_text=re.compile(r"^\s*(التحقق من متابعتي|verify my follow)\s*$", re.I)
+            ).first
             return bool(btn.count() and btn.is_visible())
         except Exception:  # noqa: BLE001
             return False

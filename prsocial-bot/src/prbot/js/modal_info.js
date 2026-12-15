@@ -21,12 +21,18 @@
   const card = cardId ? document.querySelector("[data-prbot-card='" + cardId + "']") : null;
   let root = null;
   let panel = null;
+  const vis = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+  const isModalContainer = (el) => !!(el && el.closest && el.closest('.ov-box, [role="dialog"], .modal, [class*="modal"], [class*="sheet"]'));
   const score = (el) => {
-    if (!el) return -1;
+    if (!el || !vis(el)) return -1;
     const steps = el.querySelectorAll('.stp, .step, [class*="stp"]').length;
     const links = el.querySelectorAll('a[href]').length;
+    const hasCheck = !!el.querySelector('[data-go="apicheck"]');
+    const hasTk = el.classList && el.classList.contains('tk') ? 1 : 0;
     const title = el.querySelector('h2, .m-title, [class*="title" i]');
-    return steps * 10 + links + (title ? 5 : 0);
+    const modalBonus = isModalContainer(el) ? 50 : 0;
+    const listPenalty = (el.hasAttribute && el.hasAttribute('data-prbot-card') && !isModalContainer(el)) ? -30 : 0;
+    return modalBonus + listPenalty + (hasCheck ? 25 : 0) + (hasTk ? 15 : 0) + steps * 10 + links + (title ? 5 : 0);
   };
   const stepCards = [];
   document.querySelectorAll('.stp, .step, [class*="stp"]').forEach(step => {
@@ -36,6 +42,11 @@
       if (t.indexOf('المكافأة') > -1 && t.length < 2500) { stepCards.push(n); break; }
       n = n.parentElement;
     }
+  });
+  const modalRoots = Array.from(document.querySelectorAll('.ov-box, [role="dialog"], .modal, [class*="modal"], [class*="sheet"], div.tk')).filter(el => {
+    if (!vis(el)) return false;
+    const t = squash(el.innerText || '');
+    return t.length > 20 && t.length < 4000 && (t.indexOf('المكافأة') > -1 || !!el.querySelector('.stp, [data-go="apicheck"]'));
   });
 
   // 2) the start button (the site calls it بدء)
@@ -61,17 +72,18 @@
     }
   }
   if (!panel) {
-    let best = Infinity;
+    let bestLen = Infinity;
     for (const el of all) {
+      if (!vis(el)) continue;
       const t = squash(el.innerText || '');
-      if (t.length > 40 && t.length < 4000 && t.indexOf('المكافأة') > -1 && priceRe.test(t) && t.length < best) {
+      if (t.length > 40 && t.length < 4000 && t.indexOf('المكافأة') > -1 && priceRe.test(t) && t.length < bestLen) {
         panel = el;
-        best = t.length;
+        bestLen = t.length;
       }
     }
   }
-  let best = -1;
-  [card, panel].concat(stepCards).forEach(el => {
+  let best = -100;
+  modalRoots.concat([panel, card]).concat(stepCards).forEach(el => {
     if (!el) return;
     const sc = score(el);
     if (sc > best) { best = sc; root = el; }
@@ -101,35 +113,62 @@
   while ((m = handleRe.exec(text)) !== null) { if (handles.indexOf(m[1]) < 0) handles.push(m[1]); }
   out.handles = handles;
 
-  // the target account is the one on the row of the status chip; the
-  // "الحساب" row holds our own account, never the target
+  // Exclude the worker's own account shown inside the "الحساب" stat box
+  let workerHandle = '';
+  const ownMatch = text.match(/الحساب\s+@([A-Za-z0-9._]{2,40})/);
+  if (ownMatch) workerHandle = ownMatch[1].toLowerCase();
+
+  // the target account is the one on the row of the status chip or title header
   const chipEl = root.querySelector('.chip');
   if (chipEl && chipEl.parentElement) {
     const bdi = chipEl.parentElement.querySelector('bdi');
-    if (bdi) out.target = squash(bdi.innerText).replace(/^@/, '');
+    const cand = bdi ? squash(bdi.innerText).replace(/^@/, '') : '';
+    if (cand && cand.toLowerCase() !== workerHandle) out.target = cand;
+    if (!out.target) {
+      const hm = squash(chipEl.parentElement.innerText || '').match(/@([A-Za-z0-9._]{2,40})/);
+      if (hm && hm[1].toLowerCase() !== workerHandle) out.target = hm[1];
+    }
   }
   if (!out.target && titleEl && titleEl.parentElement) {
-    const bdi = titleEl.parentElement.querySelector('bdi') || titleEl.parentElement.parentElement.querySelector('bdi');
-    if (bdi) out.target = squash(bdi.innerText).replace(/^@/, '');
+    const bdi = titleEl.parentElement.querySelector('bdi') || (titleEl.parentElement.parentElement && titleEl.parentElement.parentElement.querySelector('bdi'));
+    const cand = bdi ? squash(bdi.innerText).replace(/^@/, '') : '';
+    if (cand && cand.toLowerCase() !== workerHandle) out.target = cand;
   }
-  if (!out.target && handles.length) out.target = handles[0];
 
   // every link inside the panel (follow link + post link)
+  const addLink = (href, txt) => {
+    const h = (href || '').trim();
+    if (!h || h === '#' || /\.\.\.|…/.test(h)) return;
+    if (!out.links.some(l => l.href === h)) out.links.push({href: h, text: squash(txt || '').slice(0, 140)});
+  };
   Array.from(root.querySelectorAll('a[href]')).forEach(a => {
-    const href = a.getAttribute('href') || '';
-    const txt = squash(a.innerText || '').slice(0, 140);
-    out.links.push({href: href, text: txt});
+    addLink(a.getAttribute('href') || '', a.innerText || '');
   });
   Array.from(root.querySelectorAll('a, button, [role="button"], span, div')).forEach(el => {
-    const href = el.getAttribute('href') || el.getAttribute('data-href') || '';
-    const text = squash(el.innerText || '');
+    const href = el.getAttribute('href') || el.getAttribute('data-href') || el.getAttribute('data-url') || el.getAttribute('data-link') || el.getAttribute('data-copy') || '';
+    const txt = squash(el.innerText || '');
     const html = el.innerHTML || '';
-    const m = html.match(/https?:\/\/[^\s"'<>]+/i) || text.match(/https?:\/\/[^\s"'<>]+/i);
-    const targetUrl = m ? m[0] : (href && /^https?:\/\//i.test(href) ? href : '');
-    if (targetUrl && /instagram\.com/i.test(targetUrl) && !out.links.some(l => l.href === targetUrl)) {
-      out.links.push({href: targetUrl, text: text});
+    const mh = html.match(/https?:\/\/[^\s"'<>]+/i) || txt.match(/https?:\/\/[^\s"'<>]+/i);
+    const mw = !mh ? (html.match(/www\.instagram\.com\/[^\s"'<>]+/i) || txt.match(/www\.instagram\.com\/[^\s"'<>]+/i)) : null;
+    let targetUrl = mh ? mh[0] : (mw ? 'https://' + mw[0] : (href && /^https?:\/\//i.test(href) ? href : ''));
+    if (targetUrl && /instagram\.com/i.test(targetUrl)) {
+      addLink(targetUrl, txt);
     }
   });
+
+  if (!out.target) {
+    for (const l of out.links) {
+      const lm = l.href.match(/instagram\.com\/([A-Za-z0-9._]+)/i);
+      if (lm && !/^(p|reel|tv|reels)$/i.test(lm[1]) && lm[1].toLowerCase() !== workerHandle) {
+        out.target = lm[1];
+        break;
+      }
+    }
+  }
+  if (!out.target && handles.length) {
+    const nonWorker = handles.find(h => h.toLowerCase() !== workerHandle);
+    if (nonWorker) out.target = nonWorker;
+  }
 
   // the steps of the task (follow / like / confirm)
   out.steps = Array.from(root.querySelectorAll('.stp, .step, [class*="stp"]')).map(s => ({
