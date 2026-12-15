@@ -112,12 +112,16 @@ def _clear_stale_lock(profile_dir: str) -> None:
 
 def launch(ctx: Config, profile_dir: str, headless: Optional[bool] = None):
     """Launch a persistent browser context so logins survive restarts."""
+    os.environ.setdefault("NODE_OPTIONS", "--max-old-space-size=64")
     from playwright.sync_api import sync_playwright
 
     bcfg = ctx.get("browser", {})
     headless = bcfg.get("headless", True) if headless is None else headless
+    low_mem = bool(bcfg.get("low_memory", True))
     executable = bcfg.get("executable_path") or find_chromium(headless=bool(headless))
-    viewport = bcfg.get("viewport") or {"width": 1024, "height": 768}
+    viewport = bcfg.get("viewport") or ({"width": 960, "height": 720} if low_mem else {"width": 1280, "height": 900})
+    if low_mem and isinstance(viewport, dict) and viewport.get("width", 0) > 1024:
+        viewport = {"width": 960, "height": 720}
     args = [
         "--no-sandbox",
         "--disable-dev-shm-usage",
@@ -130,8 +134,13 @@ def launch(ctx: Config, profile_dir: str, headless: Optional[bool] = None):
         "--mute-audio",
         "--disable-remote-fonts",
         "--autoplay-policy=document-user-activation-required",
+        "--disable-site-isolation-trials",
+        "--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,MediaRouter,OptimizationHints,AudioServiceOutOfProcess",
         "--renderer-process-limit=1",
-        "--js-flags=--max-old-space-size=160",
+        "--js-flags=--max-old-space-size=%d" % (96 if low_mem else 160),
+        "--disk-cache-size=1",
+        "--media-cache-size=1",
+        "--aggressive-cache-discard",
         "--disable-blink-features=AutomationControlled",
         "--no-first-run",
         "--no-default-browser-check",
@@ -140,7 +149,9 @@ def launch(ctx: Config, profile_dir: str, headless: Optional[bool] = None):
         "--disable-renderer-backgrounding",
         "--password-store=basic",
     ]
-    log.info("launching chromium (headless=%s) profile=%s", headless, profile_dir)
+    if low_mem and headless:
+        args.extend(["--no-zygote", "--single-process"])
+    log.info("launching chromium (headless=%s low_mem=%s) profile=%s", headless, low_mem, profile_dir)
     _clear_stale_lock(profile_dir)
     playwright = sync_playwright().start()
     context = playwright.chromium.launch_persistent_context(
@@ -158,12 +169,23 @@ def launch(ctx: Config, profile_dir: str, headless: Optional[bool] = None):
     )
     context.set_default_timeout(int(bcfg.get("timeout_ms") or 30000))
     _harden(context)
-    if bcfg.get("low_memory", True):
+    if low_mem:
+        def _low_mem_route(route):
+            req = route.request
+            rtype = req.resource_type
+            url = (req.url or "").lower()
+            if rtype in ("media", "font"):
+                return route.abort()
+            if rtype == "image":
+                # Keep images only on login / Cloudflare Turnstile pages
+                if any(h in url for h in ("instagram.com", "cdninstagram.com", "fbcdn.net")):
+                    return route.abort()
+                if "pr.social" in url and "/login" not in url and "challenge" not in url:
+                    return route.abort()
+            return route.continue_()
+
         try:
-            context.route(
-                "**/*.{mp4,webm,m4v,mov,woff,woff2,ttf,otf}",
-                lambda route: route.abort(),
-            )
+            context.route("**/*", _low_mem_route)
         except Exception as exc:  # noqa: BLE001
             log.debug("low-memory media route failed: %s", exc)
     seed_cookies(context, bcfg.get("cookies_file") or "", mode=str(bcfg.get("seed_mode") or "missing_only"))

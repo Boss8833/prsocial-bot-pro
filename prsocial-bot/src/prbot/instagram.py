@@ -11,11 +11,35 @@ from .util import get_logger, sleep_jitter
 log = get_logger("instagram")
 
 # Instagram renders the follow button with its own label.  The Arabic word
-# is "أتابع" and the follower counter shows "... أتابع" as well, so the
-# label has to be matched exactly - a loose match clicks the counter.
-FOLLOW_LABELS = ["أتابع", "Follow", "متابعة", "تابع", "متابَع"]
-UNFOLLOW_LABELS = ["إلغاء المتابعة", "إلغاء المتابعه", "Unfollow", "Following", "تتابع", "متابِع"]
-LIKE_LABELS = ["إعجاب", "Like"]
+# for Following ("أتابعه" / "أتابع" / "تتابع") must NOT be confused with
+# the Follow action ("متابعة" / "Follow"), otherwise an already-followed
+# profile could be unfollowed or fail verification.
+FOLLOW_LABELS = ["متابعة", "متابَعة", "Follow", "تابع", "Follow back", "Follow Back", "متابعة أيضًا", "متابعة أيضاً", "رد المتابعة"]
+UNFOLLOW_LABELS = [
+    "أتابعه", "تتابعه", "أتابع", "تتابع", "متابِع", "متابَع",
+    "جاري المتابعة", "تمت المتابعة", "تم إرسال الطلب", "إلغاء المتابعة",
+    "إلغاء المتابعه", "Following", "Requested", "Unfollow",
+]
+LIKE_LABELS = ["إعجاب", "أعجبني", "اعجبني", "Like"]
+UNLIKE_LABELS = ["إلغاء الإعجاب", "إلغاء الاعجاب", "Unlike"]
+
+
+def _dismiss_popups(page) -> None:
+    for pat in (
+        r"السماح بكل ملفات",
+        r"Allow all cookies",
+        r"Accept all",
+        r"Decline optional cookies",
+        r"رفض ملفات تعريف الارتباط",
+        r"^\s*(Not now|ليس الآن|Later|لاحقاً|لاحقا)\s*$",
+    ):
+        try:
+            btn = page.locator("button, [role='button']").filter(has_text=re.compile(pat, re.I)).first
+            if btn.count() and btn.is_visible():
+                click_safe(btn, timeout_ms=2500)
+                page.wait_for_timeout(600)
+        except Exception:  # noqa: BLE001
+            continue
 
 
 def _norm(text: str) -> str:
@@ -37,8 +61,10 @@ def _username_from(url: str) -> str:
 _JS_LABELS = """
 (words) => {
   const squash = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const vis = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
   const nodes = Array.from(document.querySelectorAll('button, [role="button"], a[role="button"]'));
   for (const el of nodes) {
+    if (!vis(el)) continue;
     const own = squash(el.innerText || '');
     if (words.indexOf(own) > -1) return el;
     const aria = squash(el.getAttribute('aria-label') || '');
@@ -57,12 +83,7 @@ def _label_present(page, words: list[str]) -> bool:
 
 
 def _click_label(page, words: list[str], timeout_ms: int = 8000) -> bool:
-    """Click the button whose label is exactly one of the given words.
-
-    The label has to match completely: Instagram shows the follower counter
-    as "620 أتابع" and a loose match would click the counter instead of
-    the follow button.
-    """
+    """Click the button whose label is exactly one of the given words."""
     for word in words:
         pattern = re.compile(r"^\s*%s\s*$" % re.escape(word), re.I)
         for loc in (
@@ -92,73 +113,81 @@ def follow(page, url: str, base_url: str, timeout_sec: int = 45) -> bool:
         url = "%s/%s/" % (base_url.rstrip("/"), url.strip("/@"))
     log.info("instagram: following %s", url)
     page.goto(url, wait_until="domcontentloaded")
-    # Human-like profile inspection matching the video: let profile load,
-    # scroll down briefly to view posts, return up, then click Follow.
-    sleep_jitter(2.0, 3.2)
-    try:
-        page.mouse.wheel(0, 320)
-        sleep_jitter(0.8, 1.5)
-        page.mouse.wheel(0, 260)
-        sleep_jitter(0.7, 1.3)
-        page.mouse.wheel(0, -580)
-    except Exception:  # noqa: BLE001
-        pass
-    sleep_jitter(1.0, 2.2)
+    sleep_jitter(1.8, 2.8)
+    _dismiss_popups(page)
 
     username = _username_from(page.url) or _username_from(url)
+    # Wait for Instagram's React profile header to hydrate (crucial on low-CPU containers)
+    hydrate_deadline = time.time() + min(18, max(8, int(timeout_sec * 0.45)))
+    while time.time() < hydrate_deadline:
+        cur_url = (page.url or "").lower()
+        if "/accounts/login" in cur_url or "/challenge" in cur_url:
+            log.warning("instagram: session redirected to login/challenge (%s)", page.url)
+            return False
+        if _label_present(page, UNFOLLOW_LABELS) or _label_present(page, FOLLOW_LABELS):
+            break
+        _dismiss_popups(page)
+        page.wait_for_timeout(900)
+
+    try:
+        page.mouse.wheel(0, 260)
+        sleep_jitter(0.5, 1.0)
+        page.mouse.wheel(0, -260)
+    except Exception:  # noqa: BLE001
+        pass
+
     if _label_present(page, UNFOLLOW_LABELS):
         log.info("instagram: already following %s", username)
-        sleep_jitter(1.5, 2.8)
+        sleep_jitter(1.2, 2.0)
         return True
 
     if not _click_label(page, FOLLOW_LABELS, timeout_ms=8000):
         # fall back to the looser candidates
         btn = find_first(
             page,
-            [Spec("role", "button", name=re.compile(r"^\s*(follow|متابعة|أتابع)", re.I))]
+            [Spec("role", "button", name=re.compile(r"^\s*(follow(\s*back)?|متابعة|تابع)", re.I))]
             + [Spec("css", 'button[aria-label*="Follow" i]')]
             + [Spec("css", 'svg[aria-label*="Follow" i]')]
             + [Spec("css", 'a[role="button"][href*="follow"]')]
             + [Spec("css", "span:has-text('Follow')")],
-            timeout_sec * 1000,
+            min(12000, timeout_sec * 1000),
         )
         if btn is None:
-            log.warning("instagram: follow button not found for %s", username)
+            log.warning("instagram: follow button not found for %s (url=%s)", username, page.url)
             return False
         if not click_safe(btn):
             return False
 
-    # wait until the button turns into "unfollow"; Instagram sometimes
-    # drops the first click while the page is still hydrating, so the page
-    # is reloaded once before giving up
+    # Wait until the button turns into "Following / أتابعه"; Instagram sometimes
+    # drops the first click while hydrating, so reload once before giving up.
     for attempt in range(2):
-        deadline = time.time() + 15
+        deadline = time.time() + 14
         while time.time() < deadline:
             if _label_present(page, UNFOLLOW_LABELS):
                 log.info("instagram: follow confirmed for %s", username)
-                # Stay on the profile for a few seconds after following like a real user
-                sleep_jitter(2.8, 4.8)
+                sleep_jitter(2.0, 3.2)
                 return True
             page.wait_for_timeout(800)
         if attempt == 0:
             log.info("instagram: reloading %s to check the follow again", username)
             try:
                 page.reload(wait_until="domcontentloaded")
-                page.wait_for_timeout(4000)
+                page.wait_for_timeout(3000)
+                _dismiss_popups(page)
             except Exception as exc:  # noqa: BLE001
                 log.debug("reload failed: %s", exc)
                 break
             if _label_present(page, UNFOLLOW_LABELS):
                 log.info("instagram: follow confirmed for %s", username)
-                sleep_jitter(2.5, 4.2)
+                sleep_jitter(1.8, 3.0)
                 return True
             if not _click_label(page, FOLLOW_LABELS, timeout_ms=8000):
                 break
 
     body = page_text(page)
-    if any(w.lower() in body.lower() for w in UNFOLLOW_LABELS):
+    if any(w.lower() in body.lower() for w in ("أتابعه", "تتابعه", "Following", "Requested", "إلغاء المتابعة")):
         log.info("instagram: follow confirmed for %s", username)
-        sleep_jitter(2.5, 4.2)
+        sleep_jitter(1.8, 3.0)
         return True
     log.warning("instagram: follow not confirmed for %s", username)
     return False
@@ -168,10 +197,11 @@ def like_post(page, post_url: str, timeout_sec: int = 45) -> bool:
     """Open a post URL and like the first post on the page."""
     log.info("instagram: liking %s", post_url)
     page.goto(post_url, wait_until="domcontentloaded")
-    sleep_jitter(2.2, 3.4)
+    sleep_jitter(2.0, 3.0)
+    _dismiss_popups(page)
     try:
         page.mouse.wheel(0, 180)
-        sleep_jitter(0.6, 1.2)
+        sleep_jitter(0.5, 1.0)
         page.mouse.wheel(0, -180)
     except Exception:  # noqa: BLE001
         pass
@@ -180,34 +210,38 @@ def like_post(page, post_url: str, timeout_sec: int = 45) -> bool:
         page,
         [Spec("css", 'svg[aria-label*="Unlike" i]')]
         + [Spec("css", 'button[aria-label*="Unlike" i]')]
+        + [Spec("css", 'svg[aria-label*="إلغاء الإعجاب"]')]
         + [Spec("css", 'button[aria-label*="Like" i]')]
         + [Spec("css", 'svg[aria-label*="Like" i]')]
-        + [Spec("css", 'div[role="button"][aria-label*="Like" i]')],
-        timeout_ms=10000,
+        + [Spec("css", 'div[role="button"][aria-label*="Like" i]')]
+        + [Spec("css", 'svg[aria-label*="إعجاب"], svg[aria-label*="أعجبني"]')]
+        + [Spec("css", 'button[aria-label*="إعجاب"], button[aria-label*="أعجبني"]')],
+        timeout_ms=14000,
     )
     if liked_btn is not None:
         try:
             aria = liked_btn.get_attribute("aria-label") or ""
         except Exception:  # noqa: BLE001
             aria = ""
-        if "unlike" in aria.lower():
+        if "unlike" in aria.lower() or "إلغاء" in aria:
             log.info("instagram: post already liked")
-            sleep_jitter(1.5, 2.5)
+            sleep_jitter(1.2, 2.0)
             return True
         if click_safe(liked_btn):
-            sleep_jitter(1.8, 3.0)
+            sleep_jitter(1.5, 2.5)
             after = find_first(
                 page,
                 [Spec("css", 'svg[aria-label*="Unlike" i]')]
-                + [Spec("css", 'button[aria-label*="Unlike" i]')],
+                + [Spec("css", 'button[aria-label*="Unlike" i]')]
+                + [Spec("css", 'svg[aria-label*="إلغاء الإعجاب"]')],
                 timeout_ms=6000,
             )
             if after is not None:
                 log.info("instagram: like confirmed")
-                sleep_jitter(1.5, 2.8)
+                sleep_jitter(1.2, 2.2)
                 return True
             log.info("instagram: like click sent")
-            sleep_jitter(1.5, 2.8)
+            sleep_jitter(1.2, 2.2)
             return True
 
     # fallback: double tap the post image (Instagram mobile gesture)
@@ -219,7 +253,7 @@ def like_post(page, post_url: str, timeout_sec: int = 45) -> bool:
             x = box["x"] + box["width"] / 2
             y = box["y"] + box["height"] / 2
             page.mouse.dblclick(x, y)
-            sleep_jitter(2.0, 3.5)
+            sleep_jitter(1.8, 2.8)
             log.info("instagram: like performed by double tap")
             return True
     except Exception as exc:  # noqa: BLE001

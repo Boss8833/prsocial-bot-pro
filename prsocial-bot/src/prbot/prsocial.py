@@ -78,14 +78,25 @@ class PRSocial:
         self.tasks_path = str(ctx.get("prsocial.tasks_path", "/tasks"))
 
     # ---------------- navigation ----------------
+    def _goto_retry(self, url: str) -> None:
+        try:
+            self.page.goto(url, wait_until="domcontentloaded")
+        except Exception as exc:  # noqa: BLE001
+            if "interrupted" in str(exc).lower():
+                self.page.wait_for_timeout(800)
+                self.page.goto(url, wait_until="domcontentloaded")
+            else:
+                raise
+
     def open_tasks(self) -> bool:
         log.info("pr.social: opening tasks page")
-        self.page.goto(self.base + self.tasks_path, wait_until="domcontentloaded")
+        self._goto_retry(self.base + self.tasks_path)
         self.page.wait_for_timeout(2000)
         if "/login" in self.page.url:
             raise RuntimeError("pr.social session expired (redirected to /login)")
         self._select_network_filter()
-        self._scroll_tasks()
+        rounds = 1 if self.ctx.get("browser.low_memory", True) else 3
+        self._scroll_tasks(rounds=rounds)
         return True
 
     def _select_network_filter(self) -> None:
@@ -109,19 +120,14 @@ class PRSocial:
         except Exception:  # noqa: BLE001
             pass
 
-    def _scroll_tasks(self, rounds: int = 3) -> None:
-        """Scroll the task list so the campaigns that load later come too.
-
-        The page shows the first campaigns only; the rest of the list loads
-        while it is scrolled.  A campaign with free places can be anywhere
-        in the list, so the bot looks at all of them.
-        """
+    def _scroll_tasks(self, rounds: int = 1) -> None:
+        """Scroll the task list so the campaigns that load later come too."""
         for _ in range(max(0, int(rounds))):
             try:
-                self.page.mouse.wheel(0, 1800)
-                sleep_jitter(0.6, 1.1)
-                self.page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                self.page.mouse.wheel(0, 1400)
                 sleep_jitter(0.5, 0.9)
+                self.page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                sleep_jitter(0.4, 0.8)
             except Exception as exc:  # noqa: BLE001
                 log.debug("the scroll of the task list failed: %s", exc)
                 return
@@ -373,13 +379,13 @@ class PRSocial:
         """Click the task link box / arrow (↗) inside the open panel to capture the real URL."""
         out = {"follow_url": "", "post_url": ""}
         selectors = [
-            ".ov-box .stp a, .ov-box .lrow a, [role='dialog'] .stp a, [role='dialog'] .lrow a, div.tk .stp a, div.tk .lrow a",
+            ".ov-box .lrow a, .ov-box .stp a, [role='dialog'] .lrow a, [role='dialog'] .stp a, div.tk .lrow a, div.tk .stp a",
             ".ov-box .lrow button, .ov-box .stp button, [role='dialog'] .lrow button, div.tk .lrow button",
-            ".ov-box .lrow, [role='dialog'] .lrow, div.tk .lrow",
             ".ov-box .stp :is(a, button, [role='button']), [role='dialog'] .stp :is(a, button, [role='button']), div.tk .stp :is(a, button, [role='button'])",
-            ".ov-box :is(a, button, [role='button'], div):has-text('instagram.c'), [role='dialog'] :is(a, button, [role='button'], div):has-text('instagram.c'), div.tk :is(a, button, [role='button'], div):has-text('instagram.c')",
+            ".ov-box :is(a, button, [role='button']):has-text('instagram.c'), [role='dialog'] :is(a, button, [role='button']):has-text('instagram.c'), div.tk :is(a, button, [role='button']):has-text('instagram.c')",
         ]
-        candidate = None
+        candidates = []
+        seen_boxes = set()
         for sel in selectors:
             try:
                 loc = self.page.locator(sel)
@@ -390,68 +396,83 @@ class PRSocial:
                         continue
                     txt = (el.inner_text() or "").strip()
                     aria = (el.get_attribute("aria-label") or "").strip()
+                    title = (el.get_attribute("title") or "").strip()
                     dgo = (el.get_attribute("data-go") or "").strip()
-                    if re.search(r"(copy|نسخ|إلغاء|cancel|لا يعمل|report|التحقق|verify|بدء|start)", f"{txt} {aria} {dgo}", re.I):
+                    cls = (el.get_attribute("class") or "").strip()
+                    href_attr = (el.get_attribute("href") or el.get_attribute("data-href") or el.get_attribute("data-url") or el.get_attribute("data-link") or "").strip()
+                    target_attr = (el.get_attribute("target") or "").strip()
+                    if re.search(r"(copy|نسخ|إلغاء|cancel|لا يعمل|report|التحقق|verify|بدء|start)", f"{txt} {aria} {title} {dgo} {cls}", re.I):
                         continue
-                    # Skip copy-icon-only button if it has no instagram text and looks like a small copy control
-                    if not txt and el.locator("svg").count() and "copy" in (el.get_attribute("class") or "").lower():
+                    # Fast path: attribute already holds full Instagram URL
+                    if href_attr and "instagram.com/" in href_attr.lower() and "..." not in href_attr and "…" not in href_attr:
+                        if POST_URL_RE.search(href_attr):
+                            out["post_url"] = href_attr
+                        else:
+                            out["follow_url"] = href_attr
+                        return out
+                    is_anchor = bool(href_attr or target_attr == "_blank")
+                    if not is_anchor and not txt and not re.search(r"(open|link|external|visit|go|فتح|رابط)", f"{aria} {title} {dgo} {cls}", re.I):
                         continue
-                    candidate = el
-                    break
-                if candidate is not None:
-                    break
+                    try:
+                        box = el.bounding_box()
+                        key = (round(box["x"]), round(box["y"])) if box else None
+                    except Exception:  # noqa: BLE001
+                        key = None
+                    if key is not None:
+                        if key in seen_boxes:
+                            continue
+                        seen_boxes.add(key)
+                    candidates.append(el)
             except Exception:  # noqa: BLE001
                 continue
 
-        if candidate is None:
-            return out
-
-        before_pages = list(context.pages)
-        before_url = self.page.url
-        opened_url = ""
-        popup = None
-        try:
-            with context.expect_page(timeout=5000) as page_info:
-                click_safe(candidate, timeout_ms=5000)
-            popup = page_info.value
+        for candidate in candidates[:3]:
+            before_pages = list(context.pages)
+            before_url = self.page.url
+            opened_url = ""
+            popup = None
             try:
-                popup.wait_for_load_state("domcontentloaded", timeout=8000)
-            except Exception:  # noqa: BLE001
-                pass
-            opened_url = popup.url or ""
-        except Exception:  # noqa: BLE001
-            # Fallback if it opened asynchronously or navigated the current tab
-            self.page.wait_for_timeout(1200)
-            after_pages = [pg for pg in context.pages if pg not in before_pages]
-            if after_pages:
-                popup = after_pages[-1]
+                with context.expect_page(timeout=4500) as page_info:
+                    click_safe(candidate, timeout_ms=4500)
+                popup = page_info.value
+                try:
+                    popup.wait_for_load_state("domcontentloaded", timeout=8000)
+                except Exception:  # noqa: BLE001
+                    pass
                 opened_url = popup.url or ""
-            elif self.page.url != before_url:
-                opened_url = self.page.url or ""
-                try:
-                    self.page.go_back(wait_until="domcontentloaded")
-                except Exception:  # noqa: BLE001
-                    pass
-        finally:
-            if popup is not None and popup != self.page:
-                try:
-                    popup.close()
-                except Exception:  # noqa: BLE001
-                    pass
+            except Exception:  # noqa: BLE001
+                self.page.wait_for_timeout(1000)
+                after_pages = [pg for pg in context.pages if pg not in before_pages]
+                if after_pages:
+                    popup = after_pages[-1]
+                    opened_url = popup.url or ""
+                elif self.page.url != before_url:
+                    opened_url = self.page.url or ""
+                    try:
+                        self.page.go_back(wait_until="domcontentloaded")
+                    except Exception:  # noqa: BLE001
+                        pass
+            finally:
+                if popup is not None and popup != self.page:
+                    try:
+                        popup.close()
+                    except Exception:  # noqa: BLE001
+                        pass
 
-        if opened_url and "pr.social" not in opened_url.lower():
-            log.info("pr.social: opened task link -> %s", opened_url)
-            if POST_URL_RE.search(opened_url):
-                out["post_url"] = opened_url
-            else:
-                out["follow_url"] = opened_url
+            if opened_url and "pr.social" not in opened_url.lower():
+                log.info("pr.social: opened task link -> %s", opened_url)
+                if POST_URL_RE.search(opened_url):
+                    out["post_url"] = opened_url
+                else:
+                    out["follow_url"] = opened_url
+                return out
         return out
 
     # ---------------- my-tasks (history + the task left in progress) ----------------
     def open_my_tasks(self) -> bool:
         """Open the cabinet page that lists every task of the account."""
         log.info("pr.social: opening my-tasks page")
-        self.page.goto(self.base + "/my-tasks", wait_until="domcontentloaded")
+        self._goto_retry(self.base + "/my-tasks")
         self.page.wait_for_timeout(2500)
         if "/login" in self.page.url:
             raise RuntimeError("pr.social session expired (redirected to /login)")
@@ -521,6 +542,15 @@ class PRSocial:
             return False
         try:
             row = self.page.locator("[data-prbot-mytask='%s']" % wanted).first
+            if not row.count():
+                self.my_tasks()
+                row = self.page.locator("[data-prbot-mytask='%s']" % wanted).first
+            if not row.count():
+                tab = self.page.locator("button.nrow.st[data-st='in_progress']").first
+                if tab.count() and tab.is_visible() and click_safe(tab, timeout_ms=3000):
+                    self.page.wait_for_timeout(1200)
+                    self.my_tasks()
+                    row = self.page.locator("[data-prbot-mytask='%s']" % wanted).first
             if not row.count():
                 return False
             if not click_safe(row):
@@ -592,11 +622,7 @@ class PRSocial:
         return bool(re.search(r"(مهمة أخرى قيد التنفيذ|مهمة اخري قيد التنفيذ)", body))
 
     def confirm_task(self, card_id: str = "", handle: str = "", wait_sec: int = 60) -> bool:
-        """Press the platform's own 'verify my follow' button.
-
-        The site only releases the reward after the worker confirms the
-        action, that is what the "التحقق من متابعتي" button does.
-        """
+        """Press the platform's own 'verify my follow' button."""
         selectors = []
         if card_id:
             selectors.append("[data-prbot-card='%s'] [data-go='apicheck']" % card_id)
@@ -604,7 +630,7 @@ class PRSocial:
             selectors.append("[data-prbot-mytask='%s'] [data-go='apicheck']" % handle)
         selectors.append("[data-prbot-panel='1'] [data-go='apicheck']")
         selectors.append("[data-go='apicheck']")
-        sleep_jitter(1.2, 2.4)
+        sleep_jitter(1.0, 1.8)
         deadline = time.time() + max(0, wait_sec)
         while True:
             for selector in selectors:
@@ -618,14 +644,26 @@ class PRSocial:
                         return True
                 except Exception:  # noqa: BLE001
                     continue
+            try:
+                text_btn = self.page.locator("button, [role='button']").filter(
+                    has_text=re.compile(r"^\s*(التحقق من متابعتي|verify my follow)\s*$", re.I)
+                ).first
+                if text_btn.count() and text_btn.is_visible() and click_once(text_btn):
+                    self.page.wait_for_timeout(2500)
+                    log.info("pr.social: 'verify my follow' pressed (text)")
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
             if time.time() >= deadline:
                 break
-            # the button appears once the platform picked the task up
             log.info("pr.social: waiting for the confirm button to appear")
             self.page.wait_for_timeout(4000)
             try:
                 self.page.reload(wait_until="domcontentloaded")
-                self.page.wait_for_timeout(2500)
+                self.page.wait_for_timeout(2000)
+                if handle and "/my-tasks" in (self.page.url or ""):
+                    self.my_tasks()
+                    self.select_task(handle)
             except Exception:  # noqa: BLE001
                 break
         btn = find_first(

@@ -317,7 +317,8 @@ let cachedEnvCheck: { checkedAt: number; pythonOk: boolean; playwrightOk: boolea
 
 function checkEnvironment(force = false): { pythonOk: boolean; playwrightOk: boolean; requestsOk: boolean; chromiumPath: string } {
   const now = Date.now();
-  if (!force && cachedEnvCheck && now - cachedEnvCheck.checkedAt < 60_000) {
+  const ttlMs = cachedEnvCheck?.playwrightOk && cachedEnvCheck?.chromiumPath ? 600_000 : 60_000;
+  if (!force && cachedEnvCheck && (now - cachedEnvCheck.checkedAt < ttlMs || (supervisor.child && cachedEnvCheck))) {
     return cachedEnvCheck;
   }
   const res = runPythonHelper(
@@ -372,11 +373,10 @@ function readLedgerSnapshot(): LedgerSnapshot {
   const now = Date.now();
   try {
     const st = fs.statSync(LEDGER_PATH);
+    const minCheckMs = supervisor.child ? 20_000 : 10_000;
     if (
       cachedLedger &&
-      cachedLedger.mtimeMs === st.mtimeMs &&
-      cachedLedger.size === st.size &&
-      now - cachedLedger.checkedAt < 10_000
+      ((cachedLedger.mtimeMs === st.mtimeMs && cachedLedger.size === st.size) || now - cachedLedger.checkedAt < minCheckMs)
     ) {
       return cachedLedger.data;
     }
@@ -469,7 +469,12 @@ function spawnBotCycle(): void {
   appendLogLine(`=== ${new Date().toISOString()} supervisor: starting bot cycle (dryRun=${supervisor.dryRun}) ===`);
   const child = spawn("python3", args, {
     cwd: BOT_DIR,
-    env: { ...process.env, PYTHONPATH: BOT_SRC, PYTHONUNBUFFERED: "1" },
+    env: {
+      ...process.env,
+      PYTHONPATH: BOT_SRC,
+      PYTHONUNBUFFERED: "1",
+      NODE_OPTIONS: "--max-old-space-size=64",
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
 

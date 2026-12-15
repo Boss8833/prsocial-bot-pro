@@ -56,6 +56,10 @@ class Engine:
         page.set_default_timeout(30000)
         return page
 
+    def _on_prsocial_task_ui(self) -> bool:
+        url = (self.prs.page.url or "").lower()
+        return (self.prs.base.lower() in url) and ("/tasks" in url or "/my-tasks" in url)
+
     def _ensure_instagram_session(self, page) -> bool:
         """Fast check that the Instagram tab carries a logged-in session."""
         try:
@@ -229,13 +233,7 @@ class Engine:
             return False
 
     def _instagram_action(self, task_type: str, follow_url: str, post_url: str, text: str = "") -> bool:
-        """Perform the action the task really asks for.
-
-        pr.social sells "متابعة على Instagram" (follow the profile) and
-        "إعجاب على Instagram" (like one post).  A task that lists a post
-        and mentions the like step needs both actions, a plain follow task
-        needs the follow only.
-        """
+        """Perform the action the task really asks for using single-tab when low_memory is enabled."""
         timeout = int(self.runner.get("action_timeout_sec", 45))
         kind = (task_type or "").strip()
         blob = "%s %s" % (kind, text or "")
@@ -246,14 +244,15 @@ class Engine:
             wants_like = True
         log.info("instagram: plan follow=%s like=%s", wants_follow, wants_like)
         ok = True
-        tab = self._new_tab()
+        single_tab = bool(self.ctx.get("browser.single_tab", self.ctx.get("browser.low_memory", True)))
+        tab = self.prs.page if single_tab else self._new_tab()
         try:
             if wants_follow:
                 log.info("instagram: follow step for %s", follow_url)
                 ok = follow(tab, follow_url, self.ig_base, timeout_sec=timeout)
                 if not ok:
                     log.warning("follow step did not confirm for %s", follow_url)
-                time.sleep(2)
+                time.sleep(1.5)
             if wants_like and post_url:
                 log.info("instagram: like step for %s", post_url)
                 ok = like_post(tab, post_url, timeout_sec=timeout) and ok
@@ -262,23 +261,19 @@ class Engine:
             elif wants_follow and self.runner.get("like_after_follow"):
                 self._like_from_profile(tab, follow_url)
         finally:
-            try:
-                tab.close()
-            except Exception:  # noqa: BLE001
-                pass
+            if not single_tab:
+                try:
+                    tab.close()
+                except Exception:  # noqa: BLE001
+                    pass
         return ok
 
     def ensure_instagram(self) -> bool:
-        """Make sure the Instagram tab carries a session, log in only if needed.
-
-        A dead session is not the end of the run: the cookie file may hold a
-        newer session, so it is imported again and the login is retried.  The
-        bot keeps running while Instagram is unreachable, it only stops
-        starting new tasks.
-        """
+        """Make sure the Instagram session is live, using single-tab when low_memory is enabled."""
         if self._ig_ready:
             return True
-        tab = self._new_tab()
+        single_tab = bool(self.ctx.get("browser.single_tab", self.ctx.get("browser.low_memory", True)))
+        tab = self.prs.page if single_tab else self._new_tab()
         try:
             from .auth import _instagram_logged_in
 
@@ -289,10 +284,6 @@ class Engine:
                 self.ig_error = ""
                 return True
 
-            # the session died - a cookie file may carry a newer one.  The
-            # primary file is tried first, then the spare files (a second
-            # instagram account keeps the bot working when the first session
-            # is killed), and last the file that holds the newest session id.
             for source, mode in self._cookie_sources():
                 log.warning("instagram: the session is not valid, importing %s again", source)
                 try:
@@ -324,12 +315,18 @@ class Engine:
         except Exception as exc:  # noqa: BLE001
             log.warning("instagram session check failed: %s", exc)
             self.ig_error = str(exc)
+            if single_tab:
+                try:
+                    tab.wait_for_timeout(600)
+                except Exception:  # noqa: BLE001
+                    pass
             return False
         finally:
-            try:
-                tab.close()
-            except Exception:  # noqa: BLE001
-                pass
+            if not single_tab:
+                try:
+                    tab.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     # ------------------------------------------------------------------ waiting
     def _modal_verdict(self) -> str:
@@ -574,6 +571,15 @@ class Engine:
                 steps.get("type", ""), follow_url, post_url, steps.get("text", "")
             )
 
+            # In single-tab mode self.prs.page navigated to Instagram; bring it
+            # back to pr.social (/my-tasks -> select_task) before cancelling or verifying.
+            if not self._on_prsocial_task_ui():
+                try:
+                    self.prs.open_my_tasks()
+                    self.prs.select_task(target)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("returning to pr.social failed: %s", exc)
+
             if not action_ok:
                 log.warning("task %s: Instagram action not confirmed - NOT pressing verify, cancelling task", target)
                 self._ig_ready = False
@@ -594,6 +600,12 @@ class Engine:
                     pass
                 return "failed"
 
+            if not self.prs.has_confirm_button():
+                try:
+                    self.prs.open_my_tasks()
+                    self.prs.select_task(target)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("selecting task for confirm failed: %s", exc)
             self.prs.confirm_task(card_id=card.get("id", ""), handle=target)
 
             self.prs.page.bring_to_front()
@@ -772,6 +784,12 @@ class Engine:
                     self.prs.confirm_task(handle=target)
                 else:
                     action_ok = self._instagram_action(task.get("type", ""), follow_url, post_url, text)
+                    if not self._on_prsocial_task_ui() or not self.prs.has_confirm_button():
+                        try:
+                            self.prs.open_my_tasks()
+                            self.prs.select_task(target)
+                        except Exception:  # noqa: BLE001
+                            pass
                     if not action_ok:
                         log.warning("resume: %s Instagram action not confirmed - NOT pressing verify", target)
                         self._ig_ready = False

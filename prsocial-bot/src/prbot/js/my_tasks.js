@@ -43,7 +43,7 @@
         handle = m ? m[1] : '';
       }
     }
-    if (handle) r.setAttribute('data-prbot-mytask', handle);
+    if (handle) r.setAttribute('data-prbot-mytask', handle.toLowerCase());
     rows.push({
       type: squash(typeEl ? typeEl.innerText : ''),
       handle: handle,
@@ -65,7 +65,7 @@
 
   // 2) the card of the selected task: it holds the links and the buttons
   const panels = [];
-  Array.from(document.querySelectorAll('div.tk')).forEach((c) => {
+  Array.from(document.querySelectorAll('div.tk, .ov-box, [role="dialog"]')).forEach((c) => {
     const titleEl = c.querySelector('h2');
     const chip = c.querySelector('.chip');
     const handleEl = c.querySelector('bdi');

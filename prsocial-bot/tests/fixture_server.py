@@ -121,16 +121,26 @@ async function confirmTask(id){
   var d = await r.json();
   var t = byId(id);
   document.getElementById('panel').innerHTML = panelHtml(t, true, d.status);
-  var row = document.querySelector('.tk-item[data-id="' + id + '"] .chip');
-  if (row){
-    row.textContent = d.status === 'paid' ? 'تم الدفع' : 'تم الرفض';
-    row.className = 'chip ' + (d.status === 'paid' ? 'ok' : 'bad');
-  }
+  if (typeof STATUSES !== 'undefined') STATUSES[id] = d.status;
+  var label = d.status === 'paid' ? 'تم الدفع' : (d.status === 'review' ? 'قيد المراجعة' : 'تم الرفض');
+  var cls = 'chip ' + (d.status === 'paid' ? 'ok' : (d.status === 'review' ? 'warn' : 'bad'));
+  document.querySelectorAll('.tk-item[data-id="' + id + '"] .chip, [data-row="' + id + '"] .chip').forEach(function(row){
+    row.textContent = label;
+    row.className = cls;
+  });
+}
+function openHistory(id){
+  var t = byId(id);
+  if (!t) return;
+  var st = (typeof STATUSES !== 'undefined' && STATUSES[id]) ? STATUSES[id] : 'new';
+  document.getElementById('panel').innerHTML = panelHtml(t, st !== 'new', st);
 }
 function openFirst(){ openTask(TASKS[0].id); }
 document.addEventListener('click', function(ev){
-  const el = ev.target.closest('[data-action]');
+  const el = ev.target.closest('[data-action], [data-row]');
   if (!el) return;
+  const rowId = el.getAttribute('data-row');
+  if (rowId) { openHistory(rowId); return; }
   const id = el.getAttribute('data-id');
   const action = el.getAttribute('data-action');
   if (action === 'open') openTask(id);
@@ -359,7 +369,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send("<!doctype html><body>not found</body>", status=404)
 
     def _shell(self, title: str, rows: str, panel: str, open_first: bool, banner: str = "") -> str:
-        js = (PAGE_JS.replace("__TASKS__", json.dumps(TASKS, ensure_ascii=False))
+        statuses = {t["id"]: self._status_of(t["id"]) for t in TASKS}
+        js = ("const STATUSES = " + json.dumps(statuses) + ";\n"
+              + PAGE_JS.replace("__TASKS__", json.dumps(TASKS, ensure_ascii=False))
               .replace("__BASE__", self._base()))
         boot = "openFirst();" if open_first else ""
         return ("<!doctype html><html lang='ar' dir='rtl'><head><meta charset='utf-8'>"
