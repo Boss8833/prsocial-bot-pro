@@ -342,22 +342,18 @@ class Engine:
             return "done"
         if "تم الرفض" in text or "مرفوض" in text:
             return "rejected"
-        if "تم الإرسال للمراجعة" in text or "تم ارسال للمراجعة" in text or "قيد المراجعة" in text:
+        if "تم الإرسال للمراجعة" in text or "تم ارسال للمراجعة" in text:
+            return "submitted_review"
+        if "قيد المراجعة" in text:
             return "review"
         return ""
 
     def wait_outcome(self, target: str, timeout_sec: int) -> str:
-        """Wait until the platform pays (or rejects) the task.
-
-        The normal flow of pr.social is: the task is started, the worker
-        confirms the action with "التحقق من متابعتي", the modal shows
-        "جارٍ التحقق..." for several seconds and then moves to
-        "تم الإرسال للمراجعة" / "قيد المراجعة" and pays it later.
-        """
+        """Wait briefly for immediate verdict, moving right on once queued for review."""
         started = time.time()
         deadline = started + timeout_sec
-        poll = max(3, int(self.runner.get("verify_poll_sec", 5)))
-        grace = max(0, int(self.runner.get("review_grace_sec", 25)))
+        poll = max(2, int(self.runner.get("verify_poll_sec", 3)))
+        grace = min(4, max(0, int(self.runner.get("review_grace_sec", 2))))
         seen = ""
         reviewed_at = 0.0
         while time.time() < deadline:
@@ -365,6 +361,9 @@ class Engine:
             if verdict in ("done", "rejected"):
                 log.info("pr.social: verdict from the task panel: %s", verdict)
                 return verdict
+            if verdict == "submitted_review":
+                log.info("pr.social: task %s submitted for review (قيد المراجعة), moving straight to next task", target)
+                return "reviewing"
             if verdict == "review":
                 if not reviewed_at:
                     reviewed_at = time.time()
@@ -372,9 +371,7 @@ class Engine:
                 if time.time() - reviewed_at >= grace:
                     log.info("pr.social: task %s stays under review, moving on", target)
                     return "reviewing"
-            # Stay on the modal for the first 10s so "جارٍ التحقق..." finishes
-            # naturally just like in the human flow before switching to /my-tasks.
-            if time.time() - started >= 10 or not self.prs._modal_open():
+            if time.time() - started >= max(3, grace) or not self.prs._modal_open():
                 try:
                     state = self.prs.task_state(target)
                 except Exception as exc:  # noqa: BLE001
@@ -391,9 +388,8 @@ class Engine:
                 if key == "review":
                     if not reviewed_at:
                         reviewed_at = time.time()
-                        log.info("pr.social: task %s is under review, the platform pays it", target)
+                        log.info("pr.social: task %s is under review, moving on to next task", target)
                     if time.time() - reviewed_at >= grace:
-                        log.info("pr.social: task %s stays under review, moving on", target)
                         return "reviewing"
             time.sleep(poll)
         if reviewed_at:
@@ -640,10 +636,6 @@ class Engine:
                                    reward=0.0, detail="verification %s" % status,
                                    duration_sec=time.time() - started)
             self.prs.close_modal()
-            try:
-                self.prs.open_tasks()
-            except Exception:  # noqa: BLE001
-                pass
             return status
         except Exception as exc:  # noqa: BLE001
             log.exception("task failed: %s", exc)
@@ -1182,7 +1174,10 @@ class Engine:
             else:
                 errors += 1
             gc.collect()
-            sleep_jitter(delay_min, delay_max)
+            if status == "reviewing":
+                sleep_jitter(1.5, 3.0)
+            else:
+                sleep_jitter(delay_min, delay_max)
 
         stats = self.ledger.stats()
         summary = "done=%d failed=%s earned=$%s under_review=$%s (%s)" % (

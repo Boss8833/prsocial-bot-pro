@@ -46,10 +46,10 @@ DEFAULTS: dict[str, Any] = {
         "max_tasks": 0,
         "max_duration_min": 0,
         "min_reward": 0.0,
-        "delay_min_sec": 12,
-        "delay_max_sec": 40,
+        "delay_min_sec": 4,
+        "delay_max_sec": 12,
         "verify_timeout_sec": 240,
-        "verify_poll_sec": 5,
+        "verify_poll_sec": 3,
         "action_timeout_sec": 45,
         "max_consecutive_errors": 3,
         "dry_run": False,
@@ -60,7 +60,7 @@ DEFAULTS: dict[str, Any] = {
         "idle_poll_sec": 60,
         "idle_max_sec": 180,
         # grace window for the platform to pay a task it just reviewed
-        "review_grace_sec": 25,
+        "review_grace_sec": 2,
         # how long the bot waits before it tries the instagram session again
         "ig_retry_sec": 30,
         # where the bot writes what it is doing right now (inside the
