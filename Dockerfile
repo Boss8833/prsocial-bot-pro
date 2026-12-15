@@ -6,10 +6,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 WORKDIR /app
 
-# Install Python 3 + pip for the automation worker
+# Install Python 3 + pip + libatomic1 (required by Playwright's bundled driver)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     python3-pip \
+    libatomic1 \
     ca-certificates \
     curl \
     && rm -rf /var/lib/apt/lists/*
