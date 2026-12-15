@@ -22,7 +22,7 @@ RUN pip3 install --no-cache-dir --break-system-packages -r prsocial-bot/requirem
 
 # Install Node dependencies and build the frontend bundle
 COPY package.json ./
-RUN npm install --no-audit --no-fund
+RUN npm install --legacy-peer-deps --no-audit --no-fund
 
 COPY . .
 RUN npm run build && mkdir -p /app/prsocial-bot/state
@@ -32,4 +32,4 @@ ENV NODE_ENV=production \
 
 EXPOSE 3000
 
-CMD ["node", "server.ts"]
+CMD ["node", "--experimental-strip-types", "server.ts"]
