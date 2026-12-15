@@ -50,7 +50,7 @@
     "restricted_poll_sec": 120,
     "review_grace_sec": 25,
     "ig_retry_sec": 30,
-    "confirm_without_instagram": true,
+    "confirm_without_instagram": false,
     "status_file": "status.json",
     "lock_wait_sec": 0,
     "max_task_refusals": 8,

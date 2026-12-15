@@ -560,16 +560,27 @@ class Engine:
                 steps.get("type", ""), follow_url, post_url, steps.get("text", "")
             )
 
-            # Tell the platform the action is done: this is the
-            # "verify my follow" button that releases the reward.  It is
-            # only pressed when the action really happened, otherwise the
-            # platform checks a follow that was never made.
-            if action_ok:
-                self.prs.confirm_task(card_id=card.get("id", ""), handle=target)
-            else:
-                log.warning("task %s: the action was not confirmed, not confirming", target)
-                # the action can only fail when the instagram session died
+            if not action_ok:
+                log.warning("task %s: Instagram action not confirmed - NOT pressing verify, cancelling task", target)
                 self._ig_ready = False
+                try:
+                    self.prs.page.bring_to_front()
+                    self.prs.cancel_task()
+                except Exception:  # noqa: BLE001
+                    pass
+                self.ledger.record(
+                    "failed", network="instagram", action="follow+like", target=target,
+                    reward=0.0, detail="instagram action not confirmed (verify skipped)",
+                    duration_sec=time.time() - started,
+                )
+                self.prs.close_modal()
+                try:
+                    self.prs.open_tasks()
+                except Exception:  # noqa: BLE001
+                    pass
+                return "failed"
+
+            self.prs.confirm_task(card_id=card.get("id", ""), handle=target)
 
             self.prs.page.bring_to_front()
             status = self.wait_outcome(target, int(self.runner.get("verify_timeout_sec", 240)))
@@ -740,18 +751,17 @@ class Engine:
             else:
                 acted = True
                 if not self.ensure_instagram():
-                    if not self.runner.get("confirm_without_instagram", True):
-                        log.warning("resume: no instagram session, %s stays pending", target)
-                        continue
-                    # Instagram is unreachable, but the action may be done
-                    # from the last run and the platform checks the follow
-                    # on its own side.  The confirm button is pressed anyway:
-                    # a task that stays open blocks every new task of the
-                    # account, and the platform decides if it is paid.
+                    if not self.runner.get("confirm_without_instagram", False):
+                        log.warning("resume: no instagram session, NOT verifying %s until Instagram is restored", target)
+                        return handled
                     log.warning("resume: no instagram session, confirming %s on the platform anyway", target)
                     self.prs.confirm_task(handle=target)
                 else:
-                    self._instagram_action(task.get("type", ""), follow_url, post_url, text)
+                    action_ok = self._instagram_action(task.get("type", ""), follow_url, post_url, text)
+                    if not action_ok:
+                        log.warning("resume: %s Instagram action not confirmed - NOT pressing verify", target)
+                        self._ig_ready = False
+                        return handled
                     self.prs.confirm_task(handle=target)
             verify_timeout = int(self.runner.get("verify_timeout_sec", 240))
             status = self.wait_outcome(target, verify_timeout)
@@ -867,6 +877,17 @@ class Engine:
                 pending = []
             if pending:
                 names = ", ".join(str(t.get("handle") or "?") for t in pending[:3])
+                if not self.runner.get("confirm_without_instagram", False) and not self.ensure_instagram():
+                    wait = max(30, int(self.runner.get("ig_retry_sec", 60)))
+                    log.warning("engine: pending task (%s) waiting for live instagram session before verifying", names)
+                    self._wait_until(
+                        wait,
+                        check=self.ensure_instagram,
+                        state="waiting_instagram",
+                        reason="بانتظار جلسة إنستجرام لتنفيذ المتابعة قبل الضغط على التحقق (%s)" % names,
+                        step=10,
+                    )
+                    continue
                 log.info("engine: %d task(s) not finished yet (%s) - finishing them first",
                          len(pending), names)
                 self.write_status("finishing", "%d task(s) not finished yet" % len(pending))

@@ -71,10 +71,9 @@ DEFAULTS: dict[str, Any] = {
         # how many refused tasks ("كل الأماكن محجوزة") the bot walks through
         # with the "next task" button before it gives up
         "max_task_refusals": 8,
-        # confirm a task on the platform even when instagram is not
-        # reachable: the platform checks the follow on its own side and a
-        # task that stays open blocks every new task of the account
-        "confirm_without_instagram": True,
+        # never confirm a task on the platform if instagram is unreachable:
+        # require an actual confirmed follow/like before pressing Verify.
+        "confirm_without_instagram": False,
         # how many tries a stuck task gets before it is cancelled, so it
         # does not block every new task of the account
         "max_stuck_tries": 3,
