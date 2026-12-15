@@ -421,9 +421,13 @@ class Engine:
                     detail="the card of the task did not open",
                 )
                 return "skipped"
-            self.prs.page.wait_for_timeout(800)
+            self.prs.page.wait_for_timeout(1000)
             picked = (card.get("handles") or [""])[0].lstrip("@")
-            if not self.prs.card_open(picked):
+            # First ensure the task is started so the link and account details appear just like in the user's video flow
+            self.prs.start_task(target=picked, card_id=card.get("id", ""))
+            self.prs.page.wait_for_timeout(1200)
+
+            if not self.prs.card_open(picked) and not self.prs.has_confirm_button():
                 log.warning("the card of %s is not on the screen, skipping the task", picked)
                 self.ledger.record(
                     "skipped", network="instagram", action="follow+like", target=picked,
@@ -435,6 +439,7 @@ class Engine:
                 except Exception:  # noqa: BLE001
                     pass
                 return "skipped"
+
             if not self.prs.has_start_button(card.get("id", "")) and not self.prs.has_confirm_button():
                 hold = self.prs.follow_review_hold()
                 if hold:
