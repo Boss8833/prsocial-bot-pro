@@ -1,0 +1,6 @@
+{
+  "name": "PR.SOCIAL Bot Console",
+  "description": "لوحة تشغيل ومراقبة مستمرة لبوت تنفيذ مهام PR.SOCIAL وإنستجرام بدون توقف",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

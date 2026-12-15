@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prsocial-bot"
+version = "1.0.0"
+description = "Browser automation bot for PR.SOCIAL Instagram tasks"
+requires-python = ">=3.10"
+dependencies = ["playwright>=1.40"]
+
+[project.scripts]
+prbot = "prbot.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+prbot = ["js/*.js"]

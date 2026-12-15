@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: prsocial-bot-console
+    runtime: docker
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PRBOT_AUTO_START
+        value: "true"
+      - key: PRBOT_PR_TOKEN
+        sync: false
+      - key: PRBOT_IG_SESSIONID
+        sync: false
+      - key: PRBOT_PROXY
+        sync: false

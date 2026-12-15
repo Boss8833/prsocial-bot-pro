@@ -1,0 +1,876 @@
+import express from "express";
+import fs from "fs";
+import path from "path";
+import { spawn, spawnSync } from "child_process";
+import type { ChildProcess } from "child_process";
+import { fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const BOT_DIR = path.resolve(__dirname, "prsocial-bot");
+const BOT_SRC = path.join(BOT_DIR, "src");
+const CONFIG_PATH = path.join(BOT_DIR, "config.json");
+const CONFIG_EXAMPLE_PATH = path.join(BOT_DIR, "config.example.json");
+const STATE_DIR = path.join(BOT_DIR, "state");
+const STATUS_PATH = path.join(STATE_DIR, "status.json");
+const LEDGER_PATH = path.join(STATE_DIR, "ledger.sqlite3");
+const COOKIES_PATH = path.join(STATE_DIR, "cookies.json");
+const SESSIONID_PATH = path.join(STATE_DIR, "instagram.sessionid");
+const CODE_PATH = path.join(STATE_DIR, "code.txt");
+const LOG_PATH = path.join(STATE_DIR, "all_day.log");
+const SUPERVISOR_META_PATH = path.join(STATE_DIR, "supervisor.json");
+
+interface SupervisorState {
+  desiredRunning: boolean;
+  dryRun: boolean;
+  running: boolean;
+  pid: number | null;
+  startedAt: number | null;
+  restarts: number;
+  lastExitCode: number | null;
+  lastError: string;
+}
+
+const supervisor: {
+  desiredRunning: boolean;
+  dryRun: boolean;
+  child: ChildProcess | null;
+  pid: number | null;
+  startedAt: number | null;
+  restarts: number;
+  lastExitCode: number | null;
+  lastError: string;
+  restartTimer: NodeJS.Timeout | null;
+  logBuffer: string[];
+} = {
+  desiredRunning: false,
+  dryRun: false,
+  child: null,
+  pid: null,
+  startedAt: null,
+  restarts: 0,
+  lastExitCode: null,
+  lastError: "",
+  restartTimer: null,
+  logBuffer: [],
+};
+
+function ensureDirsAndConfig(): void {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  if (!fs.existsSync(CONFIG_PATH) && fs.existsSync(CONFIG_EXAMPLE_PATH)) {
+    fs.copyFileSync(CONFIG_EXAMPLE_PATH, CONFIG_PATH);
+  }
+}
+
+function cleanCookieToken(val: string | undefined, prefix: string): string {
+  let s = String(val || "").trim();
+  if (s.startsWith(prefix)) s = s.slice(prefix.length).trim();
+  return s;
+}
+
+function bootstrapFromEnv(): void {
+  ensureDirsAndConfig();
+
+  const envProxy = String(process.env.PRBOT_PROXY || "").trim();
+  if (envProxy) {
+    const cfg = getConfigData();
+    const browser = ((cfg.browser || {}) as Record<string, unknown>);
+    if (!String(browser.proxy || "").trim()) {
+      const merged = deepMerge(cfg, { browser: { proxy: envProxy } });
+      fs.writeFileSync(CONFIG_PATH, JSON.stringify(merged, null, 2), "utf8");
+      appendLogLine("env-bootstrap: configured browser proxy from PRBOT_PROXY");
+    }
+  }
+
+  const envPr = cleanCookieToken(process.env.PRBOT_PR_TOKEN, "token=");
+  const envIg = cleanCookieToken(process.env.PRBOT_IG_SESSIONID, "sessionid=");
+  if (!envPr && !envIg) return;
+
+  let existing: Array<Record<string, unknown>> = [];
+  if (fs.existsSync(COOKIES_PATH)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(COOKIES_PATH, "utf8"));
+      if (Array.isArray(parsed)) existing = parsed;
+    } catch {
+      existing = [];
+    }
+  }
+
+  const hasPr = existing.some(
+    (c) => String(c.domain || "").includes("pr.social") && Boolean(c.value)
+  );
+  const hasIg = existing.some(
+    (c) => String(c.name || "") === "sessionid" && String(c.domain || "").includes("instagram") && Boolean(c.value)
+  );
+
+  let changed = false;
+  if (envPr && !hasPr) {
+    existing = existing.filter(
+      (c) => !(c.name === "token" && String(c.domain || "").includes("pr.social"))
+    );
+    existing.push({
+      name: "token",
+      value: envPr,
+      domain: ".pr.social",
+      path: "/",
+      httpOnly: false,
+      secure: true,
+      sameSite: "Lax",
+    });
+    changed = true;
+  }
+
+  if (envIg && !hasIg) {
+    existing = existing.filter(
+      (c) => !(c.name === "sessionid" && String(c.domain || "").includes("instagram"))
+    );
+    const igEntry = {
+      name: "sessionid",
+      value: envIg,
+      domain: ".instagram.com",
+      path: "/",
+      httpOnly: true,
+      secure: true,
+      sameSite: "Lax",
+    };
+    existing.push(igEntry);
+    if (!fs.existsSync(SESSIONID_PATH)) {
+      fs.writeFileSync(SESSIONID_PATH, JSON.stringify([igEntry], null, 2), { mode: 0o600 });
+    }
+    changed = true;
+  }
+
+  if (changed) {
+    fs.writeFileSync(COOKIES_PATH, JSON.stringify(existing, null, 2), { mode: 0o600 });
+    appendLogLine(`env-bootstrap: seeded session tokens (pr=${Boolean(envPr && !hasPr)}, ig=${Boolean(envIg && !hasIg)})`);
+  }
+}
+
+function appendLogLine(line: string): void {
+  const clean = line.replace(/\r$/, "");
+  if (!clean) return;
+  supervisor.logBuffer.push(clean);
+  if (supervisor.logBuffer.length > 300) {
+    supervisor.logBuffer.splice(0, supervisor.logBuffer.length - 300);
+  }
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.appendFileSync(LOG_PATH, clean + "\n", "utf8");
+  } catch {
+    // ignore disk log errors
+  }
+}
+
+function saveSupervisorMeta(): void {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.writeFileSync(
+      SUPERVISOR_META_PATH,
+      JSON.stringify(
+        {
+          desiredRunning: supervisor.desiredRunning,
+          dryRun: supervisor.dryRun,
+          restarts: supervisor.restarts,
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function loadSupervisorMeta(): { desiredRunning: boolean; dryRun: boolean; restarts: number } {
+  try {
+    if (fs.existsSync(SUPERVISOR_META_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(SUPERVISOR_META_PATH, "utf8"));
+      return {
+        desiredRunning: Boolean(parsed.desiredRunning),
+        dryRun: Boolean(parsed.dryRun),
+        restarts: Number(parsed.restarts || 0),
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { desiredRunning: false, dryRun: false, restarts: 0 };
+}
+
+function readJsonSafe<T>(filePath: string, fallback: T): T {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function deepMerge(target: Record<string, unknown>, patch: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...target };
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (v && typeof v === "object" && !Array.isArray(v) && out[k] && typeof out[k] === "object" && !Array.isArray(out[k])) {
+      out[k] = deepMerge(out[k] as Record<string, unknown>, v as Record<string, unknown>);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function getConfigData(): Record<string, unknown> {
+  ensureDirsAndConfig();
+  const base = readJsonSafe<Record<string, unknown>>(CONFIG_EXAMPLE_PATH, {});
+  const cur = readJsonSafe<Record<string, unknown>>(CONFIG_PATH, {});
+  return deepMerge(base, cur);
+}
+
+function validateConfig(cfg: Record<string, unknown>): string[] {
+  const problems: string[] = [];
+  const pr = (cfg.prsocial || {}) as Record<string, unknown>;
+  const ig = (cfg.instagram || {}) as Record<string, unknown>;
+  const ck = readCookiesSummary();
+  if (!pr.username && !ck.hasPrSocial) problems.push("اسم مستخدم PR.SOCIAL فارغ (أو أدخل توكن PR)");
+  if (!pr.password && !ck.hasPrSocial) problems.push("كلمة مرور PR.SOCIAL فارغة (أو أدخل توكن PR)");
+  if (!ig.username && !ck.hasInstagramSession) problems.push("اسم مستخدم إنستجرام فارغ (أو أدخل توكن إنستجرام)");
+  if (!ig.password && !ck.hasInstagramSession) problems.push("كلمة مرور إنستجرام فارغة (أو أدخل توكن إنستجرام)");
+  return problems;
+}
+
+function readCookiesSummary(): {
+  exists: boolean;
+  count: number;
+  hasPrSocial: boolean;
+  hasInstagramSession: boolean;
+  updatedAt: string | null;
+} {
+  try {
+    if (!fs.existsSync(COOKIES_PATH)) {
+      return {
+        exists: false,
+        count: 0,
+        hasPrSocial: false,
+        hasInstagramSession: fs.existsSync(SESSIONID_PATH),
+        updatedAt: null,
+      };
+    }
+    const stat = fs.statSync(COOKIES_PATH);
+    const raw = JSON.parse(fs.readFileSync(COOKIES_PATH, "utf8"));
+    const list: Array<Record<string, unknown>> = Array.isArray(raw) ? raw : Array.isArray(raw?.cookies) ? raw.cookies : [];
+    const hasPrSocial = list.some((c) => String(c.domain || "").includes("pr.social") && Boolean(c.value));
+    const hasIgCookie = list.some((c) => String(c.name || "") === "sessionid" && String(c.domain || "").includes("instagram") && Boolean(c.value));
+    return {
+      exists: true,
+      count: list.length,
+      hasPrSocial,
+      hasInstagramSession: hasIgCookie || fs.existsSync(SESSIONID_PATH),
+      updatedAt: stat.mtime.toISOString(),
+    };
+  } catch {
+    return { exists: false, count: 0, hasPrSocial: false, hasInstagramSession: false, updatedAt: null };
+  }
+}
+
+function runPythonHelper(code: string, args: string[] = [], timeoutMs = 15000): { ok: boolean; stdout: string; stderr: string; status: number | null } {
+  const res = spawnSync("python3", ["-c", code, ...args], {
+    cwd: BOT_DIR,
+    env: { ...process.env, PYTHONPATH: BOT_SRC },
+    encoding: "utf8",
+    timeout: timeoutMs,
+  });
+  return {
+    ok: res.status === 0,
+    stdout: res.stdout || "",
+    stderr: res.stderr || "",
+    status: res.status,
+  };
+}
+
+let cachedEnvCheck: { checkedAt: number; pythonOk: boolean; playwrightOk: boolean; requestsOk: boolean; chromiumPath: string } | null = null;
+
+function checkEnvironment(force = false): { pythonOk: boolean; playwrightOk: boolean; requestsOk: boolean; chromiumPath: string } {
+  const now = Date.now();
+  if (!force && cachedEnvCheck && now - cachedEnvCheck.checkedAt < 60_000) {
+    return cachedEnvCheck;
+  }
+  const res = runPythonHelper(
+    `
+import json, sys
+out = {"pythonOk": True, "playwrightOk": False, "requestsOk": False, "chromiumPath": ""}
+try:
+    import playwright
+    out["playwrightOk"] = True
+except Exception:
+    pass
+try:
+    import requests
+    out["requestsOk"] = True
+except Exception:
+    pass
+try:
+    from prbot.browser import find_chromium
+    out["chromiumPath"] = find_chromium() or ""
+except Exception:
+    pass
+print(json.dumps(out))
+`,
+    [],
+    8000
+  );
+  if (res.ok) {
+    try {
+      const parsed = JSON.parse(res.stdout.trim());
+      cachedEnvCheck = { checkedAt: now, ...parsed };
+      return cachedEnvCheck!;
+    } catch {
+      // fall through
+    }
+  }
+  return { pythonOk: false, playwrightOk: false, requestsOk: false, chromiumPath: "" };
+}
+
+function readLedgerSnapshot(): {
+  stats: { total: number; completed: number; failed: number; reviewing: number; rejected: number; skipped: number; earned: number; pending: number };
+  recent: Array<Record<string, unknown>>;
+} {
+  const empty = {
+    stats: { total: 0, completed: 0, failed: 0, reviewing: 0, rejected: 0, skipped: 0, earned: 0, pending: 0 },
+    recent: [],
+  };
+  if (!fs.existsSync(LEDGER_PATH)) return empty;
+  const res = runPythonHelper(
+    `
+import json, sys
+from prbot.ledger import Ledger
+l = Ledger(sys.argv[1])
+print(json.dumps({"stats": l.stats(), "recent": l.recent(40)}, ensure_ascii=False))
+l.close()
+`,
+    [LEDGER_PATH],
+    5000
+  );
+  if (res.ok) {
+    try {
+      return JSON.parse(res.stdout.trim());
+    } catch {
+      return empty;
+    }
+  }
+  return empty;
+}
+
+function readLogTail(maxLines = 150): string[] {
+  try {
+    if (!fs.existsSync(LOG_PATH)) {
+      return supervisor.logBuffer.slice(-maxLines);
+    }
+    const content = fs.readFileSync(LOG_PATH, "utf8");
+    const lines = content.split(/\r?\n/).filter(Boolean);
+    return lines.slice(-maxLines);
+  } catch {
+    return supervisor.logBuffer.slice(-maxLines);
+  }
+}
+
+function clearStaleBrowserLock(): void {
+  const browserLock = path.join(STATE_DIR, "browser", "SingletonLock");
+  try {
+    if (fs.lstatSync(browserLock).isSymbolicLink() || fs.existsSync(browserLock)) {
+      fs.unlinkSync(browserLock);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function spawnBotCycle(): void {
+  if (!supervisor.desiredRunning) return;
+  if (supervisor.child) return;
+
+  ensureDirsAndConfig();
+  clearStaleBrowserLock();
+
+  const args = [
+    "-m",
+    "prbot.cli",
+    "--config",
+    CONFIG_PATH,
+    "--log-level",
+    "INFO",
+    "run",
+    "--max-duration-min",
+    "0",
+    "--max-tasks",
+    "0",
+    "--verify-timeout",
+    "150",
+  ];
+  if (supervisor.dryRun) {
+    args.push("--dry-run");
+  }
+
+  appendLogLine(`=== ${new Date().toISOString()} supervisor: starting bot cycle (dryRun=${supervisor.dryRun}) ===`);
+  const child = spawn("python3", args, {
+    cwd: BOT_DIR,
+    env: { ...process.env, PYTHONPATH: BOT_SRC, PYTHONUNBUFFERED: "1" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  supervisor.child = child;
+  supervisor.pid = child.pid ?? null;
+  supervisor.startedAt = Date.now();
+  supervisor.lastError = "";
+
+  const handleChunk = (buf: Buffer) => {
+    const lines = buf.toString("utf8").split(/\r?\n/);
+    for (const line of lines) {
+      if (line.trim()) appendLogLine(line);
+    }
+  };
+
+  child.stdout?.on("data", handleChunk);
+  child.stderr?.on("data", handleChunk);
+
+  child.on("error", (err) => {
+    supervisor.lastError = err.message;
+    appendLogLine(`supervisor: process error: ${err.message}`);
+  });
+
+  child.on("exit", (code, signal) => {
+    supervisor.child = null;
+    supervisor.pid = null;
+    supervisor.lastExitCode = code;
+    appendLogLine(`=== ${new Date().toISOString()} supervisor: cycle ended (code=${code}, signal=${signal || "none"}) ===`);
+
+    if (supervisor.desiredRunning) {
+      supervisor.restarts += 1;
+      saveSupervisorMeta();
+      const delayMs = code === 3 ? 20_000 : 5_000;
+      appendLogLine(`supervisor: auto-restarting in ${Math.round(delayMs / 1000)}s (restart #${supervisor.restarts})`);
+      if (supervisor.restartTimer) clearTimeout(supervisor.restartTimer);
+      supervisor.restartTimer = setTimeout(() => {
+        supervisor.restartTimer = null;
+        spawnBotCycle();
+      }, delayMs);
+    }
+  });
+}
+
+function startSupervisor(dryRun = false): void {
+  supervisor.desiredRunning = true;
+  supervisor.dryRun = dryRun;
+  saveSupervisorMeta();
+  if (supervisor.restartTimer) {
+    clearTimeout(supervisor.restartTimer);
+    supervisor.restartTimer = null;
+  }
+  if (!supervisor.child) {
+    spawnBotCycle();
+  }
+}
+
+function stopSupervisor(): void {
+  supervisor.desiredRunning = false;
+  saveSupervisorMeta();
+  if (supervisor.restartTimer) {
+    clearTimeout(supervisor.restartTimer);
+    supervisor.restartTimer = null;
+  }
+  if (supervisor.child) {
+    const proc = supervisor.child;
+    appendLogLine(`=== ${new Date().toISOString()} supervisor: stopping bot (SIGTERM) ===`);
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      if (supervisor.child === proc) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }, 5000);
+  }
+}
+
+function getSupervisorState(): SupervisorState {
+  return {
+    desiredRunning: supervisor.desiredRunning,
+    dryRun: supervisor.dryRun,
+    running: Boolean(supervisor.child),
+    pid: supervisor.pid,
+    startedAt: supervisor.startedAt,
+    restarts: supervisor.restarts,
+    lastExitCode: supervisor.lastExitCode,
+    lastError: supervisor.lastError,
+  };
+}
+
+// Watchdog every 30s: keeps the bot alive if desiredRunning is true
+setInterval(() => {
+  if (supervisor.desiredRunning && !supervisor.child && !supervisor.restartTimer) {
+    appendLogLine(`supervisor watchdog: process missing while enabled, restarting`);
+    spawnBotCycle();
+  }
+}, 30_000);
+
+async function startServer() {
+  bootstrapFromEnv();
+  const savedMeta = loadSupervisorMeta();
+  supervisor.restarts = savedMeta.restarts;
+  const shouldAutoStart = savedMeta.desiredRunning || process.env.PRBOT_AUTO_START === "true";
+  if (shouldAutoStart) {
+    const cfg = getConfigData();
+    if (validateConfig(cfg).length === 0) {
+      startSupervisor(savedMeta.dryRun);
+    } else {
+      supervisor.desiredRunning = false;
+      saveSupervisorMeta();
+    }
+  }
+
+  const app = express();
+  app.use(express.json({ limit: "2mb" }));
+
+  app.get(["/api/health", "/healthz"], (_req, res) => {
+    res.json({
+      ok: true,
+      running: Boolean(supervisor.child),
+      desiredRunning: supervisor.desiredRunning,
+      uptimeSec: Math.round(process.uptime()),
+    });
+  });
+
+  app.get("/api/overview", (_req, res) => {
+    const cfg = getConfigData();
+    const env = checkEnvironment(false);
+    const statusJson = readJsonSafe<Record<string, unknown> | null>(STATUS_PATH, null);
+    const ledger = readLedgerSnapshot();
+    const cookies = readCookiesSummary();
+    const problems = validateConfig(cfg);
+    res.json({
+      env,
+      configProblems: problems,
+      cookies,
+      status: statusJson,
+      ledger,
+      supervisor: getSupervisorState(),
+      awaitingCodeFile: fs.existsSync(CODE_PATH),
+      logs: readLogTail(140),
+    });
+  });
+
+  app.get("/api/logs", (req, res) => {
+    const limit = Math.min(500, Math.max(20, Number(req.query.limit || 200)));
+    res.json({ lines: readLogTail(limit) });
+  });
+
+  app.get("/api/config", (_req, res) => {
+    res.json(getConfigData());
+  });
+
+  app.post("/api/config", (req, res) => {
+    try {
+      const incoming = req.body as Record<string, unknown>;
+      if (!incoming || typeof incoming !== "object") {
+        res.status(400).json({ error: "صيغة الإعدادات غير صالحة" });
+        return;
+      }
+      const current = getConfigData();
+      const merged = deepMerge(current, incoming);
+      fs.writeFileSync(CONFIG_PATH, JSON.stringify(merged, null, 2), "utf8");
+      res.json({ ok: true, config: merged, problems: validateConfig(merged) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : "فشل حفظ الإعدادات" });
+    }
+  });
+
+  app.post("/api/cookies", (req, res) => {
+    try {
+      const { mode, sessionid, prToken, igSessionId, verify, cookies } = req.body as {
+        mode?: string;
+        sessionid?: string;
+        prToken?: string;
+        igSessionId?: string;
+        verify?: boolean;
+        cookies?: unknown;
+      };
+      fs.mkdirSync(STATE_DIR, { recursive: true });
+
+      const cleanToken = (val: string | undefined, prefix: string): string => {
+        let s = String(val || "").trim();
+        if (s.startsWith(prefix)) s = s.slice(prefix.length).trim();
+        return s;
+      };
+
+      if (mode === "tokens") {
+        const cleanPr = cleanToken(prToken, "token=");
+        const cleanIg = cleanToken(igSessionId, "sessionid=");
+        if (!cleanPr && !cleanIg) {
+          res.status(400).json({ error: "أدخل توكن PR.SOCIAL أو توكن إنستجرام على الأقل" });
+          return;
+        }
+        let existing: Array<Record<string, unknown>> = [];
+        if (fs.existsSync(COOKIES_PATH)) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(COOKIES_PATH, "utf8"));
+            if (Array.isArray(parsed)) existing = parsed;
+          } catch {
+            existing = [];
+          }
+        }
+        if (cleanPr) {
+          existing = existing.filter(
+            (c) => !(c.name === "token" && String(c.domain || "").includes("pr.social"))
+          );
+          existing.push({
+            name: "token",
+            value: cleanPr,
+            domain: ".pr.social",
+            path: "/",
+            httpOnly: false,
+            secure: true,
+            sameSite: "Lax",
+          });
+        }
+        if (cleanIg) {
+          existing = existing.filter(
+            (c) => !(c.name === "sessionid" && String(c.domain || "").includes("instagram"))
+          );
+          const igEntry = {
+            name: "sessionid",
+            value: cleanIg,
+            domain: ".instagram.com",
+            path: "/",
+            httpOnly: true,
+            secure: true,
+            sameSite: "Lax",
+          };
+          existing.push(igEntry);
+          fs.writeFileSync(SESSIONID_PATH, JSON.stringify([igEntry], null, 2), { mode: 0o600 });
+        }
+        fs.writeFileSync(COOKIES_PATH, JSON.stringify(existing, null, 2), { mode: 0o600 });
+        appendLogLine(`dashboard: saved tokens (pr=${Boolean(cleanPr)}, ig=${Boolean(cleanIg)}) to state/cookies.json`);
+
+        let verifyOutput = "";
+        let verifiedOk = true;
+        if (verify && !supervisor.child) {
+          const cliArgs = ["-m", "prbot.cli", "--config", CONFIG_PATH, "set-tokens"];
+          if (cleanPr) cliArgs.push("--pr", cleanPr);
+          if (cleanIg) cliArgs.push("--ig", cleanIg);
+          const check = spawnSync("python3", cliArgs, {
+            cwd: BOT_DIR,
+            env: { ...process.env, PYTHONPATH: BOT_SRC, PYTHONUNBUFFERED: "1" },
+            encoding: "utf8",
+            timeout: 90_000,
+          });
+          verifiedOk = check.status === 0;
+          verifyOutput = `${check.stdout || ""}\n${check.stderr || ""}`.trim();
+          appendLogLine(`dashboard: token verification result ok=${verifiedOk}`);
+        }
+
+        res.json({
+          ok: verifiedOk,
+          verified: Boolean(verify),
+          verifyOutput,
+          cookies: readCookiesSummary(),
+        });
+        return;
+      }
+
+      if (mode === "sessionid") {
+        const cleanId = cleanToken(sessionid, "sessionid=");
+        if (!cleanId) {
+          res.status(400).json({ error: "أدخل قيمة sessionid أولاً" });
+          return;
+        }
+        let existing: Array<Record<string, unknown>> = [];
+        if (fs.existsSync(COOKIES_PATH)) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(COOKIES_PATH, "utf8"));
+            if (Array.isArray(parsed)) existing = parsed;
+          } catch {
+            existing = [];
+          }
+        }
+        existing = existing.filter(
+          (c) => !(c.name === "sessionid" && String(c.domain || "").includes("instagram"))
+        );
+        const entry = {
+          name: "sessionid",
+          value: cleanId,
+          domain: ".instagram.com",
+          path: "/",
+          httpOnly: true,
+          secure: true,
+          sameSite: "Lax",
+        };
+        existing.push(entry);
+        fs.writeFileSync(COOKIES_PATH, JSON.stringify(existing, null, 2), { mode: 0o600 });
+        fs.writeFileSync(SESSIONID_PATH, JSON.stringify([entry], null, 2), { mode: 0o600 });
+        appendLogLine(`dashboard: updated instagram sessionid in state/cookies.json`);
+        res.json({ ok: true, cookies: readCookiesSummary() });
+        return;
+      }
+
+      const rawList = typeof cookies === "string" ? JSON.parse(cookies) : cookies;
+      const list = Array.isArray(rawList) ? rawList : (rawList as Record<string, unknown>)?.cookies;
+      if (!Array.isArray(list) || list.length === 0) {
+        res.status(400).json({ error: "ملف الكوكيز يجب أن يكون مصفوفة JSON غير فارغة" });
+        return;
+      }
+      fs.writeFileSync(COOKIES_PATH, JSON.stringify(list, null, 2), { mode: 0o600 });
+      const igEntry = list.find((c: Record<string, unknown>) => c?.name === "sessionid" && c?.value);
+      if (igEntry) {
+        fs.writeFileSync(SESSIONID_PATH, JSON.stringify([igEntry], null, 2), { mode: 0o600 });
+      }
+      appendLogLine(`dashboard: imported ${list.length} cookies into state/cookies.json`);
+      res.json({ ok: true, cookies: readCookiesSummary() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "فشل قراءة الكوكيز" });
+    }
+  });
+
+  app.post("/api/2fa", (req, res) => {
+    const code = String((req.body as { code?: string })?.code || "").trim();
+    if (!code) {
+      res.status(400).json({ error: "أدخل رمز التحقق أولاً" });
+      return;
+    }
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.writeFileSync(CODE_PATH, code, "utf8");
+    appendLogLine(`dashboard: wrote 2FA code to state/code.txt`);
+    res.json({ ok: true });
+  });
+
+  app.post("/api/supervisor/start", (req, res) => {
+    const dryRun = Boolean((req.body as { dryRun?: boolean })?.dryRun);
+    const cfg = getConfigData();
+    const problems = validateConfig(cfg);
+    if (!dryRun && problems.length > 0) {
+      res.status(400).json({
+        error: "يرجى استكمال بيانات الدخول أو استيراد الكوكيز أولاً قبل التشغيل الفعلي",
+        problems,
+      });
+      return;
+    }
+    startSupervisor(dryRun);
+    res.json({ ok: true, supervisor: getSupervisorState() });
+  });
+
+  app.post("/api/supervisor/stop", (_req, res) => {
+    stopSupervisor();
+    res.json({ ok: true, supervisor: getSupervisorState() });
+  });
+
+  app.post("/api/action", (req, res) => {
+    const cmd = String((req.body as { cmd?: string })?.cmd || "");
+    const allowed = new Set(["doctor", "status", "account", "tasks", "resume", "reconcile", "login", "export-cookies", "import-cookies"]);
+    if (!allowed.has(cmd)) {
+      res.status(400).json({ error: "أمر غير مدعوم" });
+      return;
+    }
+    ensureDirsAndConfig();
+    if (cmd === "doctor") {
+      cachedEnvCheck = null;
+    }
+    const args = ["-m", "prbot.cli", "--config", CONFIG_PATH, cmd];
+    if (cmd === "import-cookies") args.push("--force");
+    if (cmd === "tasks") args.push("--limit", "30");
+
+    const proc = spawn("python3", args, {
+      cwd: BOT_DIR,
+      env: { ...process.env, PYTHONPATH: BOT_SRC, PYTHONUNBUFFERED: "1" },
+    });
+    let output = "";
+    const timer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      output += "\n[timeout after 90s]";
+    }, 90_000);
+
+    proc.stdout.on("data", (d) => {
+      output += d.toString("utf8");
+    });
+    proc.stderr.on("data", (d) => {
+      output += d.toString("utf8");
+    });
+    proc.on("close", (code) => {
+      clearTimeout(timer);
+      res.json({ ok: code === 0, exitCode: code, output: output.trim() });
+    });
+  });
+
+  app.post("/api/tests/run", (req, res) => {
+    const testName = String((req.body as { test?: string })?.test || "test_e2e");
+    const allowedTests = new Set(["test_e2e", "test_resume", "test_review", "test_blocked", "test_limit"]);
+    if (!allowedTests.has(testName)) {
+      res.status(400).json({ error: "اختبار غير معروف" });
+      return;
+    }
+    const started = Date.now();
+    const testFile = path.join(BOT_DIR, "tests", `${testName}.py`);
+    const proc = spawn("python3", [testFile], {
+      cwd: BOT_DIR,
+      env: { ...process.env, PYTHONUNBUFFERED: "1" },
+    });
+    let output = "";
+    const timer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      output += "\n[timeout]";
+    }, 240_000);
+
+    proc.stdout.on("data", (d) => {
+      output += d.toString("utf8");
+    });
+    proc.stderr.on("data", (d) => {
+      output += d.toString("utf8");
+    });
+    proc.on("close", (code) => {
+      clearTimeout(timer);
+      res.json({
+        ok: code === 0,
+        exitCode: code,
+        durationMs: Date.now() - started,
+        output: output.trim(),
+      });
+    });
+  });
+
+  if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, "dist");
+    app.use(express.static(distDir));
+    app.get("*", (_req, res) => {
+      res.sendFile(path.join(distDir, "index.html"));
+    });
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`PR.SOCIAL Bot Console listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error("Server failed to start:", err);
+  process.exit(1);
+});

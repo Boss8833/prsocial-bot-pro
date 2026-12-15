@@ -1,0 +1,14 @@
+[Unit]
+Description=PR.SOCIAL task bot (Instagram)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/prsocial-bot
+Environment=PYTHONPATH=/opt/prsocial-bot/src
+ExecStart=/usr/bin/python3 -m prbot.cli --config /opt/prsocial-bot/config.json run --max-duration-min 720
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

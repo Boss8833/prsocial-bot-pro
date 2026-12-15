@@ -1,0 +1,18 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Bot runtime state, live session cookies, and local secrets
+prsocial-bot/state/
+prsocial-bot/config.json
+prsocial-bot/.venv/
+prsocial-bot/venv/
+**/__pycache__/
+*.pyc
+*.sqlite3
+.aistudio/

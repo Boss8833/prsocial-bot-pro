@@ -1,0 +1,67 @@
+{
+  "state_dir": "./state",
+  "browser": {
+    "headless": true,
+    "executable_path": "",
+    "proxy": "",
+    "user_agent": "",
+    "locale": "ar",
+    "timezone": "Africa/Cairo",
+    "slow_mo_ms": 0,
+    "viewport": {
+      "width": 1280,
+      "height": 900
+    },
+    "cookies_files": [],
+    "seed_mode": "missing_only"
+  },
+  "prsocial": {
+    "base_url": "https://pr.social",
+    "username": "",
+    "password": "",
+    "totp_secret": "",
+    "login_path": "/login",
+    "tasks_path": "/tasks",
+    "language": "ar"
+  },
+  "instagram": {
+    "base_url": "https://www.instagram.com",
+    "username": "",
+    "password": "",
+    "totp_secret": "",
+    "max_follows_per_hour": 60
+  },
+  "runner": {
+    "networks": [
+      "instagram"
+    ],
+    "max_tasks": 0,
+    "max_duration_min": 0,
+    "min_reward": 0,
+    "delay_min_sec": 16,
+    "delay_max_sec": 38,
+    "verify_timeout_sec": 240,
+    "verify_poll_sec": 5,
+    "action_timeout_sec": 45,
+    "max_consecutive_errors": 3,
+    "dry_run": false,
+    "like_after_follow": false,
+    "wait_when_restricted": true,
+    "restricted_poll_sec": 120,
+    "review_grace_sec": 25,
+    "ig_retry_sec": 30,
+    "confirm_without_instagram": true,
+    "status_file": "status.json",
+    "lock_wait_sec": 0,
+    "max_task_refusals": 8,
+    "max_open_tasks": 0,
+    "platform_refusal_wait_sec": 120,
+    "stop_when_no_tasks": false,
+    "idle_poll_sec": 60,
+    "idle_max_sec": 180
+  },
+  "notify": {
+    "telegram_token": "",
+    "telegram_chat_id": ""
+  }
+}

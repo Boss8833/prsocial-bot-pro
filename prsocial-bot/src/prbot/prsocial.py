@@ -1,0 +1,708 @@
+"""Driver for the pr.social web app: task list, start, steps, verification."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from typing import Any, Optional
+
+from .locators import Spec, click_once, click_safe, dump_dom, find_first, page_text
+from .util import get_logger, normalize_space, price_of, sleep_jitter
+
+log = get_logger("prsocial")
+
+PRICE_RE = re.compile(r"\\$\s?\d+(?:[.,]\d+)?|\b\d+\.\d{2,}\b")
+HANDLE_RE = re.compile(r"@([A-Za-z0-9._]{2,40})")
+INSTAGRAM_URL_RE = re.compile(r"https?://(?:www\.)?instagram\.com/[A-Za-z0-9._/-]+", re.I)
+POST_URL_RE = re.compile(r"/(?:p|reel|tv|reels)/[A-Za-z0-9_-]+", re.I)
+
+_JS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "js")
+
+
+def _js(name):
+    """Load a DOM helper script from the js/ folder."""
+    with open(os.path.join(_JS_DIR, name), "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+JS_MARK_CARDS = _js("mark_cards.js")
+JS_MODAL_INFO = _js("modal_info.js")
+JS_BALANCE = _js("balance.js")
+JS_MODAL_OPEN = _js("modal_open.js")
+JS_MY_TASKS = _js("my_tasks.js")
+
+JS_PANEL_OPEN = """
+(handle) => {
+  const vis = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+  const wanted = (handle || '').toLowerCase().replace(/^@/, '');
+  if (wanted) {
+    // the open card has to be the card of the task we picked
+    const mine = Array.from(document.querySelectorAll('div.tk')).filter(
+      (p) => vis(p) && (p.innerText || '').toLowerCase().indexOf('@' + wanted) > -1
+    );
+    if (!mine.length) return false;
+  }
+  const steps = Array.from(document.querySelectorAll('.stp, .step, [class*="stp"]')).filter(vis);
+  if (steps.length) return true;
+  const checks = Array.from(document.querySelectorAll('[data-go="apicheck"]')).filter(vis);
+  if (checks.length) return true;
+  const starts = Array.from(document.querySelectorAll('button')).filter(
+    (b) => vis(b) && /^\s*(بدء|ابدأ|إبدأ|start)/i.test(b.innerText || '')
+  );
+  return starts.length > 0;
+}
+"""
+
+JS_ANCESTOR_TEXT = """
+(el) => {
+  const out = [];
+  let n = el;
+  for (let i = 0; i < 8 && n; i++) {
+    out.push((n.innerText || '').slice(0, 3000));
+    n = n.parentElement;
+  }
+  return out;
+}
+"""
+
+
+class PRSocial:
+    def __init__(self, page, ctx, notifier, state_dir: str):
+        self.page = page
+        self.ctx = ctx
+        self.notifier = notifier
+        self.state_dir = state_dir
+        self.base = str(ctx.get("prsocial.base_url", "https://pr.social")).rstrip("/")
+        self.tasks_path = str(ctx.get("prsocial.tasks_path", "/tasks"))
+
+    # ---------------- navigation ----------------
+    def open_tasks(self) -> bool:
+        log.info("pr.social: opening tasks page")
+        self.page.goto(self.base + self.tasks_path, wait_until="domcontentloaded")
+        self.page.wait_for_timeout(2000)
+        if "/login" in self.page.url:
+            raise RuntimeError("pr.social session expired (redirected to /login)")
+        self._select_network_filter()
+        self._scroll_tasks()
+        return True
+
+    def _select_network_filter(self) -> None:
+        """Click the Instagram filter chip on /tasks just like in the video."""
+        wanted = [str(n).strip() for n in (self.ctx.get("runner.networks") or ["instagram"]) if n]
+        if len(wanted) != 1 or wanted[0].lower() != "instagram":
+            return
+        try:
+            btn = find_first(
+                self.page,
+                [
+                    Spec("css", '[data-platform="instagram"]'),
+                    Spec("css", 'button:has-text("Instagram")'),
+                    Spec("role", "button", name=re.compile(r"^\s*instagram(\s*\d+)?\s*$", re.I)),
+                ],
+                timeout_ms=2200,
+            )
+            if btn is not None and click_safe(btn, timeout_ms=3000):
+                sleep_jitter(1.0, 1.8)
+                log.info("pr.social: selected Instagram filter tab")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _scroll_tasks(self, rounds: int = 3) -> None:
+        """Scroll the task list so the campaigns that load later come too.
+
+        The page shows the first campaigns only; the rest of the list loads
+        while it is scrolled.  A campaign with free places can be anywhere
+        in the list, so the bot looks at all of them.
+        """
+        for _ in range(max(0, int(rounds))):
+            try:
+                self.page.mouse.wheel(0, 1800)
+                sleep_jitter(0.6, 1.1)
+                self.page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                sleep_jitter(0.5, 0.9)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("the scroll of the task list failed: %s", exc)
+                return
+
+    # ---------------- task discovery ----------------
+    def list_cards(self) -> list[dict[str, Any]]:
+        cards = self.page.evaluate(JS_MARK_CARDS) or []
+        log.info("pr.social: %d task cards on screen", len(cards))
+        return cards
+
+    def pick_card(self, cards: list[dict[str, Any]], min_reward: float = 0.0,
+                  networks: Optional[list[str]] = None,
+                  skip_targets: Optional[set] = None) -> Optional[dict[str, Any]]:
+        wanted = [str(n).lower() for n in (networks or ["instagram"])]
+        skip = {str(s).lower().lstrip("@") for s in (skip_targets or set())}
+        for card in cards:
+            if card.get("status") in ("done", "busy", "verifying"):
+                continue
+            network = (card.get("network") or "").lower()
+            if not network or not any(w in network for w in wanted):
+                continue
+            reward = price_of(card.get("price", ""))
+            if reward <= 0 or reward < min_reward:
+                continue
+            # a task whose places are all booked cannot be started
+            remaining = card.get("remaining", -1)
+            try:
+                remaining = int(remaining)
+            except (TypeError, ValueError):
+                remaining = -1
+            if remaining == 0:
+                continue
+            handles = [str(h).lower().lstrip("@") for h in (card.get("handles") or [])]
+            if not handles:
+                continue
+            if skip and all(h in skip for h in handles):
+                continue
+            return card
+        return None
+
+    def card_open(self, handle: str = "") -> bool:
+        """True when the card of the task is really open.
+
+        The list rows carry only the title, the price and the account; the
+        steps, the link and the confirm button show up in the card that
+        opens.  So the panel tells us whether the task was really opened -
+        and with the account of the task it also tells us whether the open
+        card is the right one.
+        """
+        try:
+            return bool(self.page.evaluate(JS_PANEL_OPEN, handle or ""))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("panel check failed: %s", exc)
+            return False
+
+    def open_card(self, card: dict[str, Any]) -> bool:
+        """Open the card of a task we picked from the list."""
+        title = self.page.locator("[data-prbot-card-title='%s']" % card["id"]).first
+        container = self.page.locator("[data-prbot-card='%s']" % card["id"]).first
+        target = None
+        if title.count():
+            target = title
+        elif container.count():
+            target = container
+        if target is None:
+            price = card.get("price") or ""
+            if price:
+                alt = find_first(self.page, [Spec("text", price)], timeout_ms=4000)
+                if alt is not None and click_safe(alt):
+                    return True
+            return False
+        try:
+            target.scroll_into_view_if_needed(timeout=6000)
+        except Exception:  # noqa: BLE001
+            pass
+        if not click_safe(target, timeout_ms=8000):
+            return False
+        sleep_jitter(1.0, 1.8)
+        if self.card_open():
+            return True
+        # the click may have missed the row: try it one more time
+        log.info("pr.social: the card did not open, clicking the row again")
+        if click_safe(target, timeout_ms=8000):
+            sleep_jitter(1.2, 2.0)
+        return self.card_open()
+
+    def _task_buttons(self, card_id: str = "") -> list[Any]:
+        """The buttons of the card we opened (or every button on the page)."""
+        out: list[Any] = []
+        if card_id:
+            try:
+                scope = self.page.locator("[data-prbot-card='%s']" % card_id)
+                if scope.count():
+                    out = scope.locator("button, a[role=button]").all()
+            except Exception:  # noqa: BLE001
+                out = []
+        if not out:
+            try:
+                out = self.page.locator("button, a[role=button]").all()[:120]
+            except Exception:  # noqa: BLE001
+                out = []
+        return out
+
+    def _button_belongs_to(self, btn, target: str) -> bool:
+        """True when the button sits inside the card of that account."""
+        wanted = (target or "").lower().lstrip("@")
+        if not wanted:
+            return True
+        try:
+            texts = btn.evaluate(JS_ANCESTOR_TEXT) or []
+        except Exception:  # noqa: BLE001
+            return True
+        for text in texts:
+            if wanted in (text or "").lower().replace("@", ""):
+                return True
+        return False
+
+    # ---------------- task lifecycle ----------------
+    def modal_info(self, card_id: str = "") -> dict[str, Any]:
+        info = self.page.evaluate(JS_MODAL_INFO, card_id or "") or {}
+        return info
+
+    def start_task(self, target: str = "", card_id: str = "") -> bool:
+        """Press the 'start' button of the card we picked.
+
+        The task list shows a start button on every card, so the button is
+        looked up inside our own card first and the account it belongs to is
+        used as a second guard.
+        """
+        sleep_jitter(0.7, 1.4)
+        info = self.modal_info()
+        candidates = []
+        for btn in self._task_buttons(card_id):
+            try:
+                if not btn.is_visible():
+                    continue
+                label = (btn.inner_text() or "").strip()
+            except Exception:  # noqa: BLE001
+                continue
+            if not re.search(r"(بدء|ابدأ|إبدأ|start)", label, re.I):
+                continue
+            if not (PRICE_RE.search(label) or len(label) < 24):
+                continue
+            candidates.append(btn)
+
+        clicked = False
+        for btn in candidates:
+            if target and not self._button_belongs_to(btn, target):
+                continue
+            if click_safe(btn):
+                clicked = True
+                break
+        if not clicked and candidates:
+            log.warning("pr.social: start button not inside the card of %s", target)
+            if click_safe(candidates[0]):
+                clicked = True
+        if not clicked:
+            btn = find_first(
+                self.page,
+                [Spec("role", "button", name=re.compile(r"^\s*(بدء|ابدأ|start)", re.I))],
+                timeout_ms=5000,
+            )
+            clicked = click_safe(btn) if btn is not None else False
+        if not clicked:
+            info = self.modal_info()
+            text = info.get("text", "")
+            if re.search(r"(قيد التنفيذ|جاري التنفيذ|in progress|started)", text, re.I):
+                log.info("pr.social: task already in progress")
+                return True
+        if clicked:
+            body = ""
+            try:
+                body = re.sub(r"[\u200e\u200f\u2066-\u2069]", " ", self.page.inner_text("body") or "")
+            except Exception:  # noqa: BLE001
+                body = ""
+            if "مهمة أخرى قيد التنفيذ" in body or "مهمة اخري قيد التنفيذ" in body:
+                log.warning("pr.social: the platform says another task is still running")
+        log.info("pr.social: start button %s", "clicked" if clicked else "NOT found")
+        if clicked:
+            self.page.wait_for_timeout(2000)
+        return clicked
+
+    def read_steps(self, card_id: str = "") -> dict[str, Any]:
+        """Extract target handle, follow URL and post URL from the open task."""
+        info = self.modal_info(card_id)
+        links = info.get("links", [])
+        post_candidates = []
+        profile_candidates = []
+        for link in links:
+            href = (link.get("href") or "").strip()
+            text = (link.get("text") or "").strip()
+            probe = "%s %s" % (href, text)
+            if not href or href == "#":
+                if re.match(r"https?://", text):
+                    href = text.split()[0]
+                    probe = href
+                else:
+                    continue
+            if POST_URL_RE.search(probe):
+                post_candidates.append(href)
+            else:
+                profile_candidates.append(href)
+        post_url = post_candidates[0] if post_candidates else ""
+        follow_url = profile_candidates[0] if profile_candidates else ""
+        if not follow_url and post_url and not POST_URL_RE.search(post_url):
+            follow_url = post_url
+        handles = info.get("handles", [])
+        target = info.get("target") or (handles[0] if handles else "")
+        if not target and follow_url:
+            m = re.search(r"instagram\.com/([A-Za-z0-9._]+)", follow_url)
+            if m:
+                target = m.group(1)
+        def _num(value):
+            try:
+                return float(str(value).replace(",", "").strip())
+            except (TypeError, ValueError):
+                return -1.0
+
+        return {
+            "reward": price_of(info.get("reward", "")),
+            "target": target,
+            "type": info.get("title", ""),
+            "follow_url": follow_url,
+            "post_url": post_url,
+            "text": info.get("text", ""),
+            "status": info.get("status", "new"),
+            "steps": info.get("steps", []),
+            "followers": info.get("followers", ""),
+            "remaining": info.get("remaining", ""),
+            "followers_n": _num(info.get("followers", "")),
+            "remaining_n": _num(info.get("remaining", "")),
+            "links": links,
+        }
+
+    # ---------------- my-tasks (history + the task left in progress) ----------------
+    def open_my_tasks(self) -> bool:
+        """Open the cabinet page that lists every task of the account."""
+        log.info("pr.social: opening my-tasks page")
+        self.page.goto(self.base + "/my-tasks", wait_until="domcontentloaded")
+        self.page.wait_for_timeout(2500)
+        if "/login" in self.page.url:
+            raise RuntimeError("pr.social session expired (redirected to /login)")
+        return True
+
+    def my_tasks(self) -> dict[str, Any]:
+        """Structured snapshot of the task cards shown on /my-tasks.
+
+        The cards only exist on that page, so the page is opened first when
+        the bot is somewhere else - otherwise the check for a task that is
+        still running would look at the task list and find nothing.
+        """
+        try:
+            if "/my-tasks" not in self.page.url:
+                self.open_my_tasks()
+            return self.page.evaluate(JS_MY_TASKS) or {}
+        except Exception as exc:  # noqa: BLE001
+            log.debug("my-tasks parse failed: %s", exc)
+            return {}
+
+    def pending_tasks(self) -> list[dict[str, Any]]:
+        """Tasks that block the next task.
+
+        pr.social allows one *running* task at a time.  A task that is
+        under review does not block a new one: it was submitted already and
+        the platform pays it later, so it is tracked separately.
+        """
+        data = self.my_tasks()
+        return [c for c in data.get("cards", []) if c.get("status_key") in ("in_progress", "pending")]
+
+    def review_tasks(self) -> list[dict[str, Any]]:
+        """Tasks the platform is reviewing (submitted, not paid yet)."""
+        data = self.my_tasks()
+        return [c for c in data.get("cards", []) if c.get("status_key") == "review"]
+
+    def open_task_count(self) -> int:
+        """How many tasks of the account are still open.
+
+        A task is open while it is running or under review.  The platform
+        refuses new tasks once too many of them are open, so the bot has to
+        know the number.
+        """
+        data = self.my_tasks()
+        cards = data.get("cards", [])
+        return len([c for c in cards
+                    if c.get("status_key") in ("in_progress", "review", "pending")])
+
+    def task_state(self, target: str) -> dict[str, Any]:
+        """Live state of one task, read from /my-tasks."""
+        self.open_my_tasks()
+        wanted = (target or "").lower().lstrip("@")
+        for card in self.my_tasks().get("cards", []):
+            handle = str(card.get("handle") or "").lower().lstrip("@")
+            if handle and handle == wanted:
+                return card
+        return {}
+
+    def select_task(self, handle: str) -> bool:
+        """Select a task in the cabinet.
+
+        The cabinet shows the card of one task at a time, so the row of the
+        task has to be clicked before its links and its confirm button are
+        on the screen.
+        """
+        wanted = (handle or "").lower().lstrip("@")
+        if not wanted:
+            return False
+        try:
+            row = self.page.locator("[data-prbot-mytask='%s']" % wanted).first
+            if not row.count():
+                return False
+            if not click_safe(row):
+                return False
+            self.page.wait_for_timeout(1500)
+            log.info("pr.social: the card of %s is on the screen", wanted)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.debug("could not select %s: %s", wanted, exc)
+            return False
+
+    def restriction(self) -> str:
+        """Restriction banner shown when the account may not take tasks."""
+        try:
+            body = self.page.inner_text("body") or ""
+        except Exception:  # noqa: BLE001
+            return ""
+        body = re.sub(r"[\u200e\u200f\u2066-\u2069]", " ", body)
+        match = re.search(r"(حسابك مقيّد\.[^\n]{0,90}?التقييد)", body)
+        if match:
+            return normalize_space(match.group(1))
+        match = re.search(r"(حسابك مقيّد[^\n]{0,80})", body)
+        return normalize_space(match.group(1)) if match else ""
+
+    def limit_state(self) -> dict[str, Any]:
+        """Detect the hourly limit of the platform.
+
+        When the account reaches the tasks-per-hour limit the site shows a
+        countdown of minutes.  The bot waits that time out and then goes
+        back to the task list instead of stopping.
+        """
+        try:
+            body = self.page.inner_text("body") or ""
+        except Exception:  # noqa: BLE001
+            return {"limited": False, "minutes": 0, "text": ""}
+        body = re.sub(r"[\u200e\u200f\u2066-\u2069]", " ", body)
+        body = normalize_space(body)
+        minutes = 0
+        match = re.search(r"(\d+)\s*(دقيقة|دقائق|دقيقه|minutes?|mins?)", body, re.I)
+        if match:
+            try:
+                minutes = int(match.group(1))
+            except ValueError:
+                minutes = 0
+        # the limit needs a phrase of its own *and* a countdown, otherwise
+        # a normal task text ("أعد المحاولة بعد ...") could stop the bot
+        notice = ""
+        for pattern in (
+            r"([^ ]{0,40}الحد الأقصى[^ ]{0,80})",
+            r"([^ ]{0,40}وصلت إلى الحد[^ ]{0,80})",
+            r"([^ ]{0,40}تجاوزت الحد[^ ]{0,80})",
+            r"([^ ]{0,40}محاولات مجانية[^ ]{0,80})",
+            r"([^ ]{0,40}الحد الساعة[^ ]{0,80})",
+            r"([^ ]{0,40}(reach the limit|try again later)[^ ]{0,80})",
+        ):
+            found = re.search(pattern, body, re.I)
+            if found:
+                notice = found.group(1).strip()
+                break
+        limited = bool(notice and minutes)
+        return {"limited": limited, "minutes": minutes, "text": notice}
+
+    def task_blocked(self) -> bool:
+        """True when the platform says another task is still running."""
+        try:
+            body = re.sub(r"[\u200e\u200f\u2066-\u2069]", " ", self.page.inner_text("body") or "")
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(re.search(r"(مهمة أخرى قيد التنفيذ|مهمة اخري قيد التنفيذ)", body))
+
+    def confirm_task(self, card_id: str = "", handle: str = "", wait_sec: int = 60) -> bool:
+        """Press the platform's own 'verify my follow' button.
+
+        The site only releases the reward after the worker confirms the
+        action, that is what the "التحقق من متابعتي" button does.
+        """
+        selectors = []
+        if card_id:
+            selectors.append("[data-prbot-card='%s'] [data-go='apicheck']" % card_id)
+        if handle:
+            selectors.append("[data-prbot-mytask='%s'] [data-go='apicheck']" % handle)
+        selectors.append("[data-prbot-panel='1'] [data-go='apicheck']")
+        selectors.append("[data-go='apicheck']")
+        sleep_jitter(1.2, 2.4)
+        deadline = time.time() + max(0, wait_sec)
+        while True:
+            for selector in selectors:
+                try:
+                    btn = self.page.locator(selector).first
+                    if not btn.count() or not btn.is_visible():
+                        continue
+                    if click_once(btn):
+                        self.page.wait_for_timeout(2500)
+                        log.info("pr.social: 'verify my follow' pressed")
+                        return True
+                except Exception:  # noqa: BLE001
+                    continue
+            if time.time() >= deadline:
+                break
+            # the button appears once the platform picked the task up
+            log.info("pr.social: waiting for the confirm button to appear")
+            self.page.wait_for_timeout(4000)
+            try:
+                self.page.reload(wait_until="domcontentloaded")
+                self.page.wait_for_timeout(2500)
+            except Exception:  # noqa: BLE001
+                break
+        btn = find_first(
+            self.page,
+            [Spec("role", "button", name=re.compile(r"(التحقق من متابعتي|verify my follow)", re.I))],
+            timeout_ms=4000,
+        )
+        if btn is None:
+            log.info("pr.social: no confirm button on screen")
+            return False
+        if not click_safe(btn):
+            log.warning("pr.social: confirm button click failed")
+            return False
+        self.page.wait_for_timeout(2500)
+        log.info("pr.social: 'verify my follow' pressed")
+        return True
+
+    def has_confirm_button(self) -> bool:
+        """True when the "verify my follow" button is on the screen."""
+        try:
+            btn = self.page.locator("[data-go='apicheck']").first
+            return bool(btn.count() and btn.is_visible())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def refusal_message(self) -> str:
+        """The reason the platform gives when it refuses to start a task."""
+        try:
+            body = re.sub(r"[\u200e\u200f\u2066-\u2069]", " ", self.page.inner_text("body") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+        for pattern in (
+            r"([^ ]{0,40}كل الأماكن محجوزة[^ ]{0,80})",
+            r"([^ ]{0,40}حُجز آخر مكان[^ ]{0,80})",
+            r"([^ ]{0,40}مهمة أخرى قيد التنفيذ[^ ]{0,80})",
+            r"([^ ]{0,40}لا توجد أماكن[^ ]{0,80})",
+        ):
+            found = re.search(pattern, body)
+            if found:
+                return normalize_space(found.group(1))
+        return ""
+
+    def next_task(self) -> bool:
+        """Press the "next task" button the platform shows when it refuses.
+
+        When the places of a task are gone the platform refuses it and
+        offers the next one instead of wasting the click.
+        """
+        btn = find_first(
+            self.page,
+            [Spec("role", "button", name=re.compile(r"(المهمة التالية|المهمة التالي|التالية|next task)", re.I))]
+            + [Spec("css", "[data-go='next']")],
+            timeout_ms=6000,
+        )
+        if btn is None:
+            return False
+        if not click_safe(btn):
+            return False
+        self.page.wait_for_timeout(2000)
+        log.info("pr.social: the task was refused, moving to the next one")
+        return True
+
+    def cancel_task(self) -> bool:
+        """Cancel the open task (used to clean up a task nobody finished)."""
+        specs = [
+            Spec("css", "[data-go='cancel']"),
+            Spec("role", "button", name=re.compile(r"(إلغاء المهمة|الغاء المهمة)", re.I)),
+        ]
+        btn = find_first(self.page, specs, timeout_ms=6000)
+        if btn is None:
+            return False
+        if not click_safe(btn):
+            return False
+        self.page.wait_for_timeout(2000)
+        log.info("pr.social: task cancelled")
+        return True
+
+    def wait_verification(self, timeout_sec: int, poll_sec: int = 5) -> str:
+        """Wait until the platform confirms the task (or times out)."""
+        deadline = time.time() + timeout_sec
+        last = ""
+        while time.time() < deadline:
+            info = self.modal_info()
+            text = info.get("text", "")
+            if text and text != last:
+                last = text
+            status = info.get("status", "new")
+            if status == "done":
+                log.info("pr.social: task marked complete")
+                return "done"
+            if re.search(r"(جار التحقق|جارٍ التحقق|verifying|جار التحويل)", text, re.I):
+                log.info("pr.social: verifying...")
+            if re.search(r"(رابط لا يعمل|link does not work)", text, re.I):
+                return "broken_link"
+            time.sleep(poll_sec)
+        log.warning("pr.social: verification timeout")
+        return "timeout"
+
+    def close_modal(self) -> None:
+        for spec in [
+            Spec("role", "button", name=re.compile(r"(إلغاء|close|إغلاق|x)", re.I)),
+            Spec("css", "[aria-label='Close' i]"),
+            Spec("css", "[class*='close' i]"),
+        ]:
+            btn = find_first(self.page, [spec], timeout_ms=2500)
+            if btn is not None and click_safe(btn):
+                break
+        for _ in range(3):
+            self.page.keyboard.press("Escape")
+            self.page.wait_for_timeout(400)
+            if not self._modal_open():
+                return
+        try:
+            self.page.mouse.click(4, 4)
+            self.page.wait_for_timeout(600)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _modal_open(self) -> bool:
+        try:
+            return bool(self.page.evaluate(JS_MODAL_OPEN))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def report_broken(self) -> None:
+        btn = find_first(
+            self.page,
+            [
+                Spec("role", "button", name=re.compile(r"(الرابط لا يعمل|رابط لا يعمل|link does not work)", re.I)),
+                Spec("text", "الرابط لا يعمل"),
+            ],
+            timeout_ms=4000,
+        )
+        if btn is not None:
+            click_safe(btn)
+
+    def balance(self) -> float:
+        """Read the account balance.
+
+        The dashboard paints the wallet from the session endpoint the page
+        itself calls, so the number is read from there.  Scraping the markup
+        is unreliable: the cabinet is full of unrelated numbers (counters,
+        totals) and reading them by position returns the wrong value.
+        """
+        if "/dashboard" not in self.page.url:
+            try:
+                self.page.goto(self.base + "/dashboard", wait_until="domcontentloaded")
+                self.page.wait_for_timeout(1500)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("dashboard open failed: %s", exc)
+        try:
+            payload = self.page.evaluate(
+                "async () => { const r = await fetch('/api/auth/me', {credentials: 'include'});"
+                " if (!r.ok) return null; const j = await r.json();"
+                " return j && j.user && j.user.balance != null ? j.user.balance : null; }"
+            )
+            if payload is not None:
+                return float(payload)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("balance fetch failed: %s", exc)
+        # last resort: the amount rendered next to the balance label
+        try:
+            raw = self.page.evaluate(JS_BALANCE) or ""
+            value = price_of(raw)
+            if 0 < value < 1000000:
+                return value
+        except Exception:  # noqa: BLE001
+            pass
+        return -1.0
+
+    def dump(self, name: str) -> str:
+        return dump_dom(self.page, self.state_dir, name)

@@ -1,0 +1,1069 @@
+"""The task loop: pick -> start -> act on Instagram -> confirm -> verify -> record."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from typing import Any, Optional
+
+from .auth import login_instagram
+from .instagram import follow, like_post
+from .ledger import Ledger
+from .locators import Spec, click_safe, find_first
+from .notify import Notifier
+from .prsocial import PRSocial
+from .util import get_logger, price_of, sleep_jitter
+
+log = get_logger("engine")
+
+
+class Engine:
+    def __init__(self, ctx, prs: PRSocial, context, notifier: Notifier, ledger: Ledger, state_dir: str):
+        self.ctx = ctx
+        self.prs = prs
+        self.context = context
+        self.notifier = notifier
+        self.ledger = ledger
+        self.state_dir = state_dir
+        self.ig_base = str(ctx.get("instagram.base_url", "https://www.instagram.com")).rstrip("/")
+        self.runner = ctx.get("runner", {}) or {}
+        self.stop_reason = ""
+        self.done_targets: set[str] = set()
+        self._ig_ready = False
+        self._ig_notified = False
+        self.ig_error = ""
+        self.ig_source = ""
+        self._done = 0
+        self._errors = 0
+        self._open_tasks = 0
+        self._last_target = ""
+        self.state = "starting"
+        self._refused = False
+        self._last_diagnosis = ""
+        self._last_diagnosis_at = 0.0
+        # handles of the tasks the platform already holds (running or under
+        # review) - they must not be picked from the list again
+        self.busy_handles: set[str] = set()
+        for row in ledger.recent(500):
+            if row.get("status") == "completed" and row.get("target"):
+                self.done_targets.add(str(row["target"]).lower().lstrip("@"))
+
+    # ------------------------------------------------------------------ helpers
+    def _new_tab(self):
+        page = self.context.new_page()
+        page.set_default_timeout(30000)
+        return page
+
+    def _ensure_instagram_session(self, page) -> bool:
+        """Fast check that the Instagram tab carries a logged-in session."""
+        try:
+            page.goto(self.ig_base + "/", wait_until="domcontentloaded")
+            page.wait_for_timeout(1500)
+            body = (page.inner_text("body") or "").lower()
+            if "/accounts/login" in page.url:
+                return False
+            return not ("log in" in body and "password" in body and "home" not in body)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("instagram session probe failed: %s", exc)
+            return False
+
+    def _cookie_sources(self) -> list[tuple[str, str]]:
+        """The cookie files that can bring a session back, best first.
+
+        The primary file comes first, then the spare files of
+        browser.cookies_files (a second instagram account is used as a
+        backup when the first one is killed), and last the sidecar file
+        that keeps the newest session id.
+        """
+        out: list[tuple[str, str]] = []
+        primary = str(self.ctx.get("browser.cookies_file") or "")
+        if primary:
+            out.append((primary, "always"))
+        for extra in (self.ctx.get("browser.cookies_files") or []):
+            path = str(extra or "")
+            if path and path not in [p for p, _ in out]:
+                out.append((path, "always"))
+        try:
+            from .browser import sessionid_path
+
+            side = sessionid_path(primary) if primary else ""
+            if side and os.path.exists(side):
+                out.append((side, "always"))
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
+    def write_status(self, state: str, reason: str = "", **extra) -> None:
+        """Write what the bot is doing right now to state/status.json.
+
+        The log is long, the status file is one glance: it tells if the bot
+        is working, waiting for the platform to pay the reviews or waiting
+        for a live instagram session.
+        """
+        path = str(self.runner.get("status_file") or "").strip()
+        if not path:
+            path = os.path.join(self.state_dir, "status.json")
+        elif not os.path.isabs(path):
+            # a relative path belongs to the state dir of this run, so a
+            # test never writes its status into the state of the real bot
+            path = os.path.join(self.state_dir, path)
+        try:
+            stats = self.ledger.stats()
+        except Exception:  # noqa: BLE001
+            stats = {}
+        data = {
+            "state": state,
+            "reason": reason,
+            "when": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+            "done": self._done,
+            "failed": stats.get("failed"),
+            "reviewing": stats.get("reviewing"),
+            "earned": stats.get("earned"),
+            "open_tasks": self._open_tasks,
+            "instagram": "ok" if self._ig_ready else "dead",
+            "last_task": self._last_target,
+        }
+        data.update(extra)
+        self.state = state
+        self.reason = reason
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("could not write the status file: %s", exc)
+
+    def _wait_until(self, seconds: float, check=None, state: str = "waiting",
+                    reason: str = "", step: float = 10.0) -> bool:
+        """Wait, but never blindly.
+
+        The condition is checked every few seconds, so the bot goes back to
+        work the moment the problem is gone instead of sleeping the whole
+        time.  The status file is refreshed on the way, so the reason of
+        the wait is always visible.
+        """
+        deadline = time.time() + max(0.0, float(seconds))
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return False
+            if check is not None:
+                try:
+                    if check():
+                        return True
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("the wait check failed: %s", exc)
+            self.write_status(state, reason, waiting_for=round(remaining))
+            time.sleep(min(max(1.0, float(step)), remaining))
+
+    def _pending_count(self) -> int:
+        try:
+            return len(self.prs.pending_tasks())
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _tasks_ready(self) -> bool:
+        """Is there a task on the list right now?"""
+        try:
+            self.prs.open_tasks()
+            return bool(self.prs.list_cards())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _diagnose(self, headline: str) -> str:
+        """Look at the live state and say what blocks the bot.
+
+        The bot does not wait silently: every time it gets stuck it reads
+        the platform, the ledger and instagram and writes down what it
+        found, so the reason is never a guess.
+        """
+        now = time.time()
+        if self._last_diagnosis and now - self._last_diagnosis_at < 240:
+            return self._last_diagnosis
+        parts = [headline]
+        try:
+            self.prs.open_my_tasks()
+            data = self.prs.my_tasks()
+            counters = data.get("counters", {}) or {}
+            parts.append("platform: total=%s running=%s review=%s paid=%s" % (
+                counters.get("total"), counters.get("in_progress"),
+                counters.get("review"), counters.get("paid")))
+            open_cards = [c for c in (data.get("cards") or [])
+                          if c.get("status_key") in ("in_progress", "review", "pending")]
+            if open_cards:
+                parts.append("open: " + ", ".join(
+                    "%s(%s)" % (c.get("handle"), c.get("status")) for c in open_cards[:6]))
+            else:
+                parts.append("no open task on the platform")
+        except Exception as exc:  # noqa: BLE001
+            parts.append("the platform did not answer: %s" % exc)
+        try:
+            stats = self.ledger.stats()
+            parts.append("ledger: done=%s review=%s failed=%s earned=%s" % (
+                stats.get("completed"), stats.get("reviewing"),
+                stats.get("failed"), stats.get("earned")))
+        except Exception:  # noqa: BLE001
+            pass
+        parts.append("instagram=%s" % ("ok" if self._ig_ready else "dead"))
+        text = " | ".join(parts)
+        self._last_diagnosis = text
+        self._last_diagnosis_at = now
+        log.warning("engine: analysis: %s", text)
+        return text
+
+    def _like_from_profile(self, page, profile_url: str) -> bool:
+        """Open the first post of a profile and like it."""
+        page.goto(profile_url, wait_until="domcontentloaded")
+        page.wait_for_timeout(2500)
+        try:
+            post = page.locator("a[href*='/p/'], a[href*='/reel/']").first
+            post.scroll_into_view_if_needed(timeout=8000)
+            post.click(timeout=8000)
+            page.wait_for_timeout(2500)
+            return like_post(page, page.url, timeout_sec=int(self.runner.get("action_timeout_sec", 45)))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("like from profile failed: %s", exc)
+            return False
+
+    def _instagram_action(self, task_type: str, follow_url: str, post_url: str, text: str = "") -> bool:
+        """Perform the action the task really asks for.
+
+        pr.social sells "متابعة على Instagram" (follow the profile) and
+        "إعجاب على Instagram" (like one post).  A task that lists a post
+        and mentions the like step needs both actions, a plain follow task
+        needs the follow only.
+        """
+        timeout = int(self.runner.get("action_timeout_sec", 45))
+        kind = (task_type or "").strip()
+        blob = "%s %s" % (kind, text or "")
+        mentions_like = bool(re.search(r"(لايك|إعجاب|تفاعل|منشور|like)", blob, re.I))
+        wants_follow = bool(follow_url)
+        wants_like = bool(post_url) and (mentions_like or not follow_url)
+        if not wants_like and post_url and not follow_url:
+            wants_like = True
+        log.info("instagram: plan follow=%s like=%s", wants_follow, wants_like)
+        ok = True
+        tab = self._new_tab()
+        try:
+            if wants_follow:
+                log.info("instagram: follow step for %s", follow_url)
+                ok = follow(tab, follow_url, self.ig_base, timeout_sec=timeout)
+                if not ok:
+                    log.warning("follow step did not confirm for %s", follow_url)
+                time.sleep(2)
+            if wants_like and post_url:
+                log.info("instagram: like step for %s", post_url)
+                ok = like_post(tab, post_url, timeout_sec=timeout) and ok
+            elif wants_like and follow_url:
+                ok = self._like_from_profile(tab, follow_url) and ok
+            elif wants_follow and self.runner.get("like_after_follow"):
+                self._like_from_profile(tab, follow_url)
+        finally:
+            try:
+                tab.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return ok
+
+    def ensure_instagram(self) -> bool:
+        """Make sure the Instagram tab carries a session, log in only if needed.
+
+        A dead session is not the end of the run: the cookie file may hold a
+        newer session, so it is imported again and the login is retried.  The
+        bot keeps running while Instagram is unreachable, it only stops
+        starting new tasks.
+        """
+        if self._ig_ready:
+            return True
+        tab = self._new_tab()
+        try:
+            from .auth import _instagram_logged_in
+
+            tab.goto(self.ig_base + "/", wait_until="domcontentloaded")
+            tab.wait_for_timeout(2000)
+            if _instagram_logged_in(tab, timeout_sec=15):
+                self._ig_ready = True
+                self.ig_error = ""
+                return True
+
+            # the session died - a cookie file may carry a newer one.  The
+            # primary file is tried first, then the spare files (a second
+            # instagram account keeps the bot working when the first session
+            # is killed), and last the file that holds the newest session id.
+            for source, mode in self._cookie_sources():
+                log.warning("instagram: the session is not valid, importing %s again", source)
+                try:
+                    from .browser import seed_cookies
+
+                    seed_cookies(self.context, source, mode=mode)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("cookie re-import failed: %s", exc)
+                    continue
+                try:
+                    tab.goto(self.ig_base + "/", wait_until="domcontentloaded")
+                    tab.wait_for_timeout(2500)
+                    if _instagram_logged_in(tab, timeout_sec=20):
+                        log.info("instagram: %s brought the session back", source)
+                        self._ig_ready = True
+                        self.ig_error = ""
+                        self.ig_source = source
+                        return True
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("session re-check failed: %s", exc)
+
+            ok = login_instagram(tab, self.ctx, self.notifier, self.state_dir)
+            self._ig_ready = bool(ok)
+            if not ok:
+                self.ig_error = (
+                    "the instagram session expired and no credentials are configured"
+                )
+            return bool(ok)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("instagram session check failed: %s", exc)
+            self.ig_error = str(exc)
+            return False
+        finally:
+            try:
+                tab.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ------------------------------------------------------------------ waiting
+    def _modal_verdict(self) -> str:
+        """Read the verdict straight from the open task panel, if any."""
+        try:
+            if not self.prs._modal_open():
+                return ""
+            info = self.prs.modal_info()
+        except Exception:  # noqa: BLE001
+            return ""
+        text = info.get("text", "") or ""
+        if info.get("status") == "done" or "تم الدفع" in text:
+            return "done"
+        if "تم الرفض" in text or "مرفوض" in text:
+            return "rejected"
+        if "تم الإرسال للمراجعة" in text or "تم ارسال للمراجعة" in text or "قيد المراجعة" in text:
+            return "review"
+        return ""
+
+    def wait_outcome(self, target: str, timeout_sec: int) -> str:
+        """Wait until the platform pays (or rejects) the task.
+
+        The normal flow of pr.social is: the task is started, the worker
+        confirms the action with "التحقق من متابعتي", the modal shows
+        "جارٍ التحقق..." for several seconds and then moves to
+        "تم الإرسال للمراجعة" / "قيد المراجعة" and pays it later.
+        """
+        started = time.time()
+        deadline = started + timeout_sec
+        poll = max(3, int(self.runner.get("verify_poll_sec", 5)))
+        grace = max(0, int(self.runner.get("review_grace_sec", 25)))
+        seen = ""
+        reviewed_at = 0.0
+        while time.time() < deadline:
+            verdict = self._modal_verdict()
+            if verdict in ("done", "rejected"):
+                log.info("pr.social: verdict from the task panel: %s", verdict)
+                return verdict
+            if verdict == "review":
+                if not reviewed_at:
+                    reviewed_at = time.time()
+                    log.info("pr.social: task %s submitted for review (modal)", target)
+                if time.time() - reviewed_at >= grace:
+                    log.info("pr.social: task %s stays under review, moving on", target)
+                    return "reviewing"
+            # Stay on the modal for the first 10s so "جارٍ التحقق..." finishes
+            # naturally just like in the human flow before switching to /my-tasks.
+            if time.time() - started >= 10 or not self.prs._modal_open():
+                try:
+                    state = self.prs.task_state(target)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("task state read failed: %s", exc)
+                    state = {}
+                key = str(state.get("status_key") or "")
+                if key and key != seen:
+                    seen = key
+                    log.info("pr.social: task %s is now %s", target, state.get("status") or key)
+                if key == "paid":
+                    return "done"
+                if key == "rejected":
+                    return "rejected"
+                if key == "review":
+                    if not reviewed_at:
+                        reviewed_at = time.time()
+                        log.info("pr.social: task %s is under review, the platform pays it", target)
+                    if time.time() - reviewed_at >= grace:
+                        log.info("pr.social: task %s stays under review, moving on", target)
+                        return "reviewing"
+            time.sleep(poll)
+        if reviewed_at:
+            log.info("pr.social: task %s is still under review", target)
+            return "reviewing"
+        log.warning("pr.social: verification timeout for %s", target)
+        return "timeout"
+
+    # ------------------------------------------------------------------ one task
+    def run_one(self, card: dict[str, Any]) -> str:
+        """Execute a single task. Returns the final status string."""
+        started = time.time()
+        self._refused = False
+        target = (card.get("handles") or [""])[0]
+        reward = 0.0
+        try:
+            if not self.prs.open_card(card):
+                log.warning("the card of the task did not open, skipping it")
+                self.ledger.record(
+                    "skipped", network="instagram", action="follow+like",
+                    target=(card.get("handles") or [""])[0], reward=0.0,
+                    detail="the card of the task did not open",
+                )
+                return "skipped"
+            self.prs.page.wait_for_timeout(800)
+            picked = (card.get("handles") or [""])[0].lstrip("@")
+            if not self.prs.card_open(picked):
+                log.warning("the card of %s is not on the screen, skipping the task", picked)
+                self.ledger.record(
+                    "skipped", network="instagram", action="follow+like", target=picked,
+                    reward=0.0, detail="the card of the task did not open",
+                )
+                self.prs.close_modal()
+                try:
+                    self.prs.open_tasks()
+                except Exception:  # noqa: BLE001
+                    pass
+                return "skipped"
+            # the platform can refuse a task - "كل الأماكن محجوزة" - and
+            # then it offers the next one.  The bot presses "المهمة التالية"
+            # right away and keeps working instead of losing the slot.
+            max_refusals = max(1, int(self.runner.get("max_task_refusals", 8)))
+            steps = {}
+            for attempt in range(max_refusals + 1):
+                if not self.prs.start_task(target=picked, card_id=card.get("id", "")):
+                    log.info("task already started, continuing with the open task")
+                if self.prs.task_blocked():
+                    # the platform refuses a second task while one is not finished
+                    log.warning("the platform holds the task back, another task is still open")
+                    self._refused = True
+                    self.ledger.record(
+                        "skipped", network="instagram", action="follow+like", target=picked,
+                        reward=0.0, detail="the platform keeps one task at a time",
+                        duration_sec=time.time() - started,
+                    )
+                    self.prs.close_modal()
+                    return "skipped"
+
+                # the link of the task shows up a moment after the start
+                task_started = False
+                deadline = time.time() + 20
+                while time.time() < deadline:
+                    steps = self.prs.read_steps(card.get("id", ""))
+                    if steps.get("follow_url") or steps.get("post_url"):
+                        task_started = True
+                        break
+                    if self.prs.has_confirm_button():
+                        task_started = True
+                        break
+                    shown = str(steps.get("target") or "").lower().lstrip("@")
+                    if shown and shown != picked.lower():
+                        break
+                    time.sleep(3)
+                if task_started:
+                    break
+
+                reason = self.prs.refusal_message() or "the task did not start"
+                log.warning("task %s was refused: %s", picked, reason)
+                self._refused = True
+                if attempt >= max_refusals or not self.prs.next_task():
+                    log.warning("no other task to try - skipping %s", picked)
+                    self.ledger.record(
+                        "skipped", network="instagram", action="follow+like", target=picked,
+                        reward=0.0, detail=reason[:200],
+                        duration_sec=time.time() - started,
+                    )
+                    self.prs.close_modal()
+                    try:
+                        self.prs.open_tasks()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return "skipped"
+                steps = self.prs.read_steps(card.get("id", ""))
+                next_target = str(steps.get("target") or "").lstrip("@")
+                if not next_target or next_target.lower() == picked.lower():
+                    log.warning("the next task could not be read - skipping %s", picked)
+                    self.ledger.record(
+                        "skipped", network="instagram", action="follow+like", target=picked,
+                        reward=0.0, detail=reason[:200],
+                        duration_sec=time.time() - started,
+                    )
+                    self.prs.close_modal()
+                    try:
+                        self.prs.open_tasks()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return "skipped"
+                picked = next_target
+                log.info("trying the next task: %s", picked)
+            reward = float(steps.get("reward") or 0.0) or price_of(card.get("price", ""))
+            target = steps.get("target") or target
+            log.info(
+                "task: type=%s target=%s reward=$%s follow=%s post=%s",
+                steps.get("type") or "?",
+                target,
+                reward,
+                bool(steps.get("follow_url")),
+                bool(steps.get("post_url")),
+            )
+            remaining = float(steps.get("remaining_n") or -1)
+            if remaining == 0:
+                log.warning("task %s has no places left, cancelling it", target)
+                self.prs.cancel_task()
+                self.ledger.record(
+                    "skipped", network="instagram", action="follow+like", target=target,
+                    reward=0.0, detail="no places left for this task",
+                    duration_sec=time.time() - started,
+                )
+                self.prs.close_modal()
+                try:
+                    self.prs.open_tasks()
+                except Exception:  # noqa: BLE001
+                    pass
+                return "skipped"
+
+            if self.runner.get("dry_run"):
+                log.info("dry-run: skipping the Instagram actions")
+                self.prs.close_modal()
+                return "dry_run"
+
+            follow_url = steps.get("follow_url") or ""
+            post_url = steps.get("post_url") or ""
+            if not follow_url and not post_url and target:
+                follow_url = "%s/%s/" % (self.ig_base, target)
+
+            action_ok = self._instagram_action(
+                steps.get("type", ""), follow_url, post_url, steps.get("text", "")
+            )
+
+            # Tell the platform the action is done: this is the
+            # "verify my follow" button that releases the reward.  It is
+            # only pressed when the action really happened, otherwise the
+            # platform checks a follow that was never made.
+            if action_ok:
+                self.prs.confirm_task(card_id=card.get("id", ""), handle=target)
+            else:
+                log.warning("task %s: the action was not confirmed, not confirming", target)
+                # the action can only fail when the instagram session died
+                self._ig_ready = False
+
+            self.prs.page.bring_to_front()
+            status = self.wait_outcome(target, int(self.runner.get("verify_timeout_sec", 240)))
+            if status == "done":
+                self.ledger.record(
+                    "completed", network="instagram", action="follow+like", target=target,
+                    account="", reward=reward, detail=steps.get("text", "")[:400],
+                    duration_sec=time.time() - started, raw={"card": card},
+                )
+            elif status == "reviewing":
+                # the platform is reviewing the task: the work is done and the
+                # money comes with the verdict, so the row is reconciled later
+                self.ledger.record(
+                    "reviewing", network="instagram", action="follow+like", target=target,
+                    account="", reward=reward, detail="submitted, the platform is reviewing it",
+                    duration_sec=time.time() - started, raw={"card": card},
+                )
+            elif status == "broken_link":
+                self.prs.report_broken()
+                self.ledger.record("failed", network="instagram", action="follow+like", target=target,
+                                   reward=0.0, detail="broken link reported",
+                                   duration_sec=time.time() - started)
+            else:
+                self.ledger.record("failed", network="instagram", action="follow+like", target=target,
+                                   reward=0.0, detail="verification %s" % status,
+                                   duration_sec=time.time() - started)
+            self.prs.close_modal()
+            try:
+                self.prs.open_tasks()
+            except Exception:  # noqa: BLE001
+                pass
+            return status
+        except Exception as exc:  # noqa: BLE001
+            log.exception("task failed: %s", exc)
+            self.ledger.record("failed", network="instagram", action="follow+like", target=target,
+                               reward=0.0, detail=str(exc)[:400],
+                               duration_sec=time.time() - started)
+            try:
+                self.prs.close_modal()
+            except Exception:  # noqa: BLE001
+                pass
+            return "error"
+
+    # ------------------------------------------------------------------ resume
+    def reconcile_reviews(self) -> int:
+        """Match the tasks the platform reviewed with the ledger.
+
+        pr.social pays a reviewed task later, so the row the bot wrote when
+        the task was submitted is updated as soon as the platform shows the
+        money (تم الدفع) or rejects it (تم الرفض).
+        """
+        rows = self.ledger.rows_by_status("reviewing") + self.ledger.rows_by_status("failed")
+        rows.sort(key=lambda r: int(r.get("id") or 0))
+        try:
+            data = self.prs.my_tasks()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("could not read the reviewed tasks: %s", exc)
+            data = {}
+        cards = data.get("cards", [])
+        busy = set()
+        for card in cards:
+            if card.get("status_key") in ("in_progress", "review", "pending"):
+                handle = str(card.get("handle") or "").lower().lstrip("@")
+                if handle:
+                    busy.add(handle)
+        self.busy_handles = busy
+        by_handle = {}
+        for card in cards:
+            handle = str(card.get("handle") or "").lower().lstrip("@")
+            if handle:
+                by_handle[handle] = card
+        counters = data.get("counters", {}) or {}
+        nothing_open = not int(counters.get("review") or 0) and not int(counters.get("in_progress") or 0)
+
+        changed = 0
+        for row in rows:
+            handle = str(row.get("target") or "").lower().lstrip("@")
+            card = by_handle.get(handle)
+            if not card:
+                if nothing_open and row.get("status") == "reviewing":
+                    # the platform does not know this task any more and
+                    # nothing is waiting there
+                    self.ledger.update(
+                        row["id"], status="lost", reward=0.0,
+                        detail="the platform does not list this task any more",
+                    )
+                    log.info("pr.social: task %s is not on the platform any more", handle)
+                    changed += 1
+                continue
+            key = card.get("status_key")
+            if key == "paid":
+                reward = float(row.get("reward") or 0) or float(card.get("reward") or 0)
+                self.ledger.update(
+                    row["id"], status="completed", reward=reward,
+                    detail="paid by the platform",
+                )
+                log.info("pr.social: task %s was paid ($%s)", handle, reward)
+                changed += 1
+            elif key == "rejected":
+                self.ledger.update(
+                    row["id"], status="rejected", reward=0.0,
+                    detail="rejected by the platform",
+                )
+                log.info("pr.social: task %s was rejected", handle)
+                changed += 1
+
+        # the same task can sit in the ledger twice: the platform pays it
+        # once, so only the first row keeps the money
+        kept: set[str] = set()
+        for row in self.ledger.rows_by_status("completed"):
+            handle = str(row.get("target") or "").lower().lstrip("@")
+            if not handle:
+                continue
+            if handle in kept:
+                self.ledger.update(
+                    row["id"], status="duplicate", reward=0.0,
+                    detail="the same task was already counted",
+                )
+                changed += 1
+            else:
+                kept.add(handle)
+        return changed
+
+    def resume_pending(self) -> int:
+        """Finish the tasks a previous run left in progress.
+
+        pr.social allows a single running task at a time, so a task that
+        was started but never confirmed blocks every new one.
+        """
+        try:
+            self.prs.open_my_tasks()
+            pending = self.prs.pending_tasks()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not read the pending tasks: %s", exc)
+            return 0
+        if not pending:
+            return 0
+        handled = 0
+        for task in pending:
+            target = str(task.get("handle") or "").lstrip("@")
+            reward = float(task.get("reward") or 0.0)
+            # the cabinet shows one card at a time: select the task first
+            self.prs.select_task(target)
+            card = {}
+            for item in self.prs.my_tasks().get("cards", []):
+                if str(item.get("handle") or "").lower().lstrip("@") == target.lower():
+                    card = item
+                    break
+            follow_url = card.get("follow_url") or task.get("follow_url") or ""
+            post_url = card.get("post_url") or task.get("post_url") or ""
+            # the steps of the task live in the card, not in the row of the
+            # history: without them a "follow and like" task would only follow
+            step_words = " ".join(
+                str(s.get("text") or "") for s in (card.get("steps") or [])
+            )
+            text = "%s %s %s" % (
+                task.get("type") or "",
+                card.get("panel_text") or card.get("text") or task.get("text") or "",
+                step_words,
+            )
+            if not follow_url and not post_url and target:
+                follow_url = "%s/%s/" % (self.ig_base, target)
+            log.info("resume: %s (%s) reward=$%s", target, task.get("status"), reward)
+            acted = False
+            if task.get("status_key") == "review":
+                # the platform is verifying this one already, the action is done
+                log.info("resume: %s is under review, waiting for the verdict", target)
+            else:
+                acted = True
+                if not self.ensure_instagram():
+                    if not self.runner.get("confirm_without_instagram", True):
+                        log.warning("resume: no instagram session, %s stays pending", target)
+                        continue
+                    # Instagram is unreachable, but the action may be done
+                    # from the last run and the platform checks the follow
+                    # on its own side.  The confirm button is pressed anyway:
+                    # a task that stays open blocks every new task of the
+                    # account, and the platform decides if it is paid.
+                    log.warning("resume: no instagram session, confirming %s on the platform anyway", target)
+                    self.prs.confirm_task(handle=target)
+                else:
+                    self._instagram_action(task.get("type", ""), follow_url, post_url, text)
+                    self.prs.confirm_task(handle=target)
+            verify_timeout = int(self.runner.get("verify_timeout_sec", 240))
+            status = self.wait_outcome(target, verify_timeout)
+            if status == "done":
+                self.ledger.record(
+                    "completed", network="instagram", action="resumed", target=target,
+                    reward=reward, detail="resumed task %s" % (task.get("status") or ""),
+                )
+                self.done_targets.add(target.lower())
+            elif task.get("status_key") == "review":
+                # the platform is reviewing it, the money comes with the verdict
+                if acted:
+                    self.ledger.record(
+                        "reviewing", network="instagram", action="resumed", target=target,
+                        reward=0.0, detail="still under review after %ss" % verify_timeout,
+                    )
+            else:
+                self.ledger.record(
+                    "failed", network="instagram", action="resumed", target=target,
+                    reward=0.0, detail="resume verification %s" % status,
+                )
+                # a task that stays open blocks every new task of the
+                # account, so after a few tries it is cancelled instead of
+                # blocking the account for ever
+                tries = len([
+                    r for r in self.ledger.rows_by_status("failed")
+                    if str(r.get("target") or "").lower() == target.lower()
+                ])
+                if tries >= int(self.runner.get("max_stuck_tries", 3)):
+                    log.warning("resume: %s is stuck (%d tries), cancelling it", target, tries)
+                    try:
+                        self.prs.cancel_task()
+                    except Exception:  # noqa: BLE001
+                        pass
+            handled += 1
+        return handled
+
+    @staticmethod
+    def _target_of(url: str) -> str:
+        import re
+
+        m = re.search(r"instagram\.com/([A-Za-z0-9._]+)", url or "")
+        return m.group(1) if m else ""
+
+    def _open_tasks_safe(self) -> bool:
+        """Open tasks page, automatically re-logging in if pr.social session expired."""
+        try:
+            return self.prs.open_tasks()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("pr.social open_tasks failed (%s) - attempting re-login", exc)
+            try:
+                from .auth import login_prsocial
+
+                if login_prsocial(self.prs.page, self.ctx, self.notifier, self.state_dir):
+                    return self.prs.open_tasks()
+            except Exception as exc2:  # noqa: BLE001
+                log.warning("pr.social re-login failed: %s", exc2)
+            return False
+
+    # ------------------------------------------------------------------ main loop
+    def run(self, max_tasks: int = 0, max_duration_min: int = 0, target_balance: float = 0.0) -> dict[str, Any]:
+        runner = self.runner
+        deadline = time.time() + max_duration_min * 60 if max_duration_min else None
+        continuous = (not max_tasks and not max_duration_min and not target_balance)
+        done = 0
+        errors = 0
+        max_errors = int(runner.get("max_consecutive_errors", 3))
+        min_reward = float(runner.get("min_reward", 0.0) or 0.0)
+        delay_min = float(runner.get("delay_min_sec", 12))
+        delay_max = float(runner.get("delay_max_sec", 40))
+
+        self._open_tasks_safe()
+        idle_rounds = 0
+        while True:
+            if max_tasks and done >= max_tasks:
+                self.stop_reason = "reached max tasks (%d)" % max_tasks
+                break
+            if deadline and time.time() >= deadline:
+                self.stop_reason = "reached max duration"
+                break
+            if target_balance and self.ledger.stats().get("earned", 0) >= target_balance:
+                self.stop_reason = "reached target earnings"
+                break
+            if max_errors > 0 and errors >= max_errors:
+                if continuous:
+                    log.warning("engine: %d consecutive errors - cooling down 60s and continuing", errors)
+                    self._wait_until(
+                        60,
+                        state="cooling_down",
+                        reason="cooling down after %d consecutive errors" % errors,
+                        step=10,
+                    )
+                    errors = 0
+                    self._open_tasks_safe()
+                    continue
+                self.stop_reason = "too many consecutive errors"
+                break
+
+            # 1) money that arrived for a task the platform reviewed
+            try:
+                paid = self.reconcile_reviews()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("the review reconciliation failed: %s", exc)
+                paid = 0
+            if paid:
+                log.info("engine: %d task(s) were paid by the platform", paid)
+
+            # 2) a task that is still running blocks the next one
+            try:
+                pending = self.prs.pending_tasks()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not read the pending tasks: %s", exc)
+                pending = []
+            if pending:
+                names = ", ".join(str(t.get("handle") or "?") for t in pending[:3])
+                log.info("engine: %d task(s) not finished yet (%s) - finishing them first",
+                         len(pending), names)
+                self.write_status("finishing", "%d task(s) not finished yet" % len(pending))
+                self.resume_pending()
+                self._wait_until(
+                    int(self.runner.get("idle_poll_sec", 60)),
+                    check=lambda: self._pending_count() == 0,
+                    state="finishing",
+                    reason="%d task(s) not finished yet" % len(pending),
+                    step=15,
+                )
+                continue
+
+            # 2b) the platform only lets the account keep a few tasks open
+            #     (running + under review).  When that number is reached it
+            #     refuses every new task with "كل الأماكن محجوزة", so the
+            #     bot waits for the review to be paid instead of hammering
+            try:
+                open_tasks = self.prs.open_task_count()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("could not count the open tasks: %s", exc)
+                open_tasks = 0
+            self._open_tasks = open_tasks
+            max_open = int(self.runner.get("max_open_tasks", 10) or 0)
+            if max_open and open_tasks >= max_open:
+                # A lot of tasks are under review.  That is not a reason to
+                # sit still: the list of campaigns is refreshed all the time
+                # and a fresh one can be started while the old ones are
+                # reviewed.  The platform decides - if it refuses, the bot
+                # moves to the next campaign and waits a little.
+                log.warning(
+                    "engine: %d task(s) are under review (the soft limit is %d) "
+                    "- the bot tries the list anyway",
+                    open_tasks, max_open,
+                )
+                self.write_status(
+                    "working",
+                    "%d task(s) under review, the bot keeps trying the list"
+                    % open_tasks,
+                )
+
+            # 3) no task can be started without a live instagram session
+            if not self.ensure_instagram():
+                wait = max(30, int(self.runner.get("ig_retry_sec", 120)))
+                log.warning("engine: instagram is not available (%s) - waiting %ds",
+                            self.ig_error or "no session", wait)
+                reason = self._diagnose(
+                    "instagram is not available (%s)" % (self.ig_error or "no session")
+                )
+                if not self._ig_notified:
+                    self._ig_notified = True
+                    self.notifier.send(
+                        "PR.SOCIAL: جلسة انستجرام مش شغالة (%s). البوت هيفضل شغال "
+                        "وهيستنى لحد ما تتجدد." % (self.ig_error or "no session")
+                    )
+                self._wait_until(
+                    wait,
+                    check=self.ensure_instagram,
+                    state="waiting_instagram",
+                    reason=reason,
+                    step=10,
+                )
+                continue
+            self._ig_notified = False
+
+            # the pending check moved us to /my-tasks, go back to the list
+            if not self._open_tasks_safe():
+                self._wait_until(60, check=self._open_tasks_safe, state="waiting_platform", reason="reconnecting to pr.social", step=15)
+                continue
+
+            # 4) the limit of the hour comes first: the platform shows the
+            #    countdown next to the tasks, so the bot has to look for it
+            #    before it picks anything
+            limit = self.prs.limit_state()
+            if limit.get("limited"):
+                minutes = int(limit.get("minutes") or 5)
+                log.warning(
+                    "engine: hourly limit reached (%s) - waiting %s minute(s)",
+                    limit.get("text") or "الحد الأقصى", minutes,
+                )
+                self.notifier.send(
+                    "PR.SOCIAL: وصلنا لحد التنفيذ في الساعة (%s) - البوت هيستنى %s دقيقة."
+                    % (limit.get("text") or "حد الساعة", minutes)
+                )
+                self.write_status("waiting_limit", limit.get("text") or "the hourly limit")
+                stop_at = time.time() + min(max(minutes, 1), 90) * 60 + 150
+
+                def _limit_over() -> bool:
+                    try:
+                        self.prs.open_tasks()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return not self.prs.limit_state().get("limited")
+
+                self._wait_until(
+                    max(0.0, stop_at - time.time()),
+                    check=_limit_over,
+                    state="waiting_limit",
+                    reason=limit.get("text") or "the hourly limit",
+                    step=20,
+                )
+                log.info("engine: the limit is over, back to the tasks")
+                continue
+
+            cards = self.prs.list_cards()
+            card = self.prs.pick_card(
+                cards, min_reward, self.runner.get("networks"),
+                self.done_targets | self.busy_handles,
+            )
+            if card is None:
+                # 1) the account is restricted? wait for the platform
+                note = self.prs.restriction()
+                if note:
+                    can_wait = self.runner.get("wait_when_restricted", True)
+                    if can_wait and (deadline is None or time.time() < deadline):
+                        wait = max(30, int(self.runner.get("restricted_poll_sec", 120)))
+                        log.warning("engine: account restricted, waiting %ds for the platform: %s", wait, note)
+                        self.notifier.send("PR.SOCIAL: الحساب مقيّد (%s)، البوت بيستنى رفع التقييد." % note)
+                        time.sleep(wait)
+                        self._open_tasks_safe()
+                        continue
+                    self.stop_reason = "account restricted: %s" % note
+                    log.warning("engine: %s", self.stop_reason)
+                    self.write_status("restricted", note)
+                    break
+
+                # 3) no task right now: keep checking, the list refreshes all
+                #    the time and the bot must not give up on it
+                idle_rounds += 1
+                if self.runner.get("stop_when_no_tasks", False) and idle_rounds >= 5:
+                    self.stop_reason = "no tasks left"
+                    break
+                poll = float(self.runner.get("idle_poll_sec", 60))
+                ceiling = float(self.runner.get("idle_max_sec", 180))
+                wait = min(ceiling, poll * min(idle_rounds, 4))
+                log.info("no task available (idle round %d) - checking again in %ds", idle_rounds, wait)
+                self._wait_until(
+                    wait,
+                    check=self._tasks_ready,
+                    state="idle",
+                    reason="no task available right now",
+                    step=20,
+                )
+                continue
+
+            idle_rounds = 0
+            self._last_target = str((card.get("handles") or [""])[0])
+            try:
+                status = self.run_one(card)
+            except Exception as exc:  # noqa: BLE001
+                # one broken page must not end the window: the task is
+                # counted as an error and the bot goes on with the next one
+                log.exception("the task %s hit an error: %s", self._last_target, exc)
+                status = "error"
+            # the platform rotates the session cookie while the bot works:
+            # keep the cookie file in sync so the next start is not dead
+            try:
+                from .browser import save_cookies
+
+                save_cookies(
+                    self.context,
+                    str(self.ctx.get("browser.cookies_file") or ""),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            if status in ("done", "completed", "reviewing", "error", "failed", "skipped"):
+                handles = [str(h).lower().lstrip("@") for h in (card.get("handles") or [])]
+                self.done_targets.update(handles)
+            self._done = done
+            self._errors = errors
+            self.write_status(
+                "working",
+                "last task %s -> %s" % (self._last_target or "-", status),
+                last_status=status,
+            )
+            if self._refused:
+                # every campaign of the list was refused: the platform is
+                # full right now, so the bot waits instead of hammering it
+                self._wait_until(
+                    int(self.runner.get("platform_refusal_wait_sec", 120)),
+                    state="waiting_platform",
+                    reason="the platform refused every task: %s" % (status or ""),
+                    step=20,
+                )
+            if status == "completed" or status == "done":
+                done += 1
+                errors = 0
+            elif status == "reviewing":
+                # submitted, the platform pays it later
+                done += 1
+                errors = 0
+            elif status == "dry_run":
+                done += 1
+            elif status == "skipped":
+                errors = 0
+            else:
+                errors += 1
+            sleep_jitter(delay_min, delay_max)
+
+        stats = self.ledger.stats()
+        summary = "done=%d failed=%s earned=$%s under_review=$%s (%s)" % (
+            done, stats.get("failed"), stats.get("earned"), stats.get("pending"),
+            self.stop_reason)
+        log.info("run finished: %s", summary)
+        self.notifier.summary(stats, self.stop_reason)
+        self._done = done
+        self._errors = errors
+        # a window that ends while the bot is still blocked keeps the reason,
+        # so the report says why nothing happened instead of "finished"
+        if self.state in ("waiting_instagram", "waiting_platform", "waiting_reviews",
+                          "waiting_limit", "idle"):
+            self.write_status(self.state, self.reason or self.stop_reason or "the window ended")
+        else:
+            self.write_status("finished", self.stop_reason or "the window ended")
+        return stats
