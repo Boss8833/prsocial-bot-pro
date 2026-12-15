@@ -378,7 +378,7 @@ export function OperationsView({
                       <td className="py-2.5 px-4 font-mono-tabular text-slate-900">
                         ${Number(row.reward || 0).toFixed(4)}
                       </td>
-                      <td className="py-2.5 px-4 text-slate-600 max-w-xs truncate">{row.detail || "-"}</td>
+                      <td className="py-2.5 px-4 text-slate-600 max-w-md whitespace-normal break-words" title={row.detail || ""}>{row.detail || "-"}</td>
                       <td className="py-2.5 px-4 font-mono-tabular text-slate-500" dir="ltr">
                         {row.created_at}
                       </td>

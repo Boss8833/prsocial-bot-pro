@@ -476,7 +476,13 @@ class Engine:
                 deadline = time.time() + 20
                 while time.time() < deadline:
                     steps = self.prs.read_steps(card.get("id", ""))
-                    if steps.get("follow_url") or steps.get("post_url") or self.prs.has_confirm_button():
+                    if (
+                        steps.get("follow_url")
+                        or steps.get("post_url")
+                        or steps.get("has_ig_link")
+                        or steps.get("status") == "busy"
+                        or self.prs.has_confirm_button()
+                    ):
                         task_started = True
                         break
                     if self.prs.refusal_message() or self.prs.follow_review_hold():

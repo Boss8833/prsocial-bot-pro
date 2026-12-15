@@ -12,7 +12,7 @@ from .util import get_logger, normalize_space, price_of, sleep_jitter
 
 log = get_logger("prsocial")
 
-PRICE_RE = re.compile(r"\\$\s?\d+(?:[.,]\d+)?|\b\d+\.\d{2,}\b")
+PRICE_RE = re.compile(r"\$\s?\d+(?:[.,]\d+)?|\b\d+\.\d{2,}\b")
 HANDLE_RE = re.compile(r"@([A-Za-z0-9._]{2,40})")
 INSTAGRAM_URL_RE = re.compile(r"https?://(?:www\.)?instagram\.com/[A-Za-z0-9._/-]+", re.I)
 POST_URL_RE = re.compile(r"/(?:p|reel|tv|reels)/[A-Za-z0-9_-]+", re.I)
@@ -32,13 +32,17 @@ JS_BALANCE = _js("balance.js")
 JS_MODAL_OPEN = _js("modal_open.js")
 JS_MY_TASKS = _js("my_tasks.js")
 
+CONFIRM_BTN_RE = re.compile(
+    r"^\s*(التحقق(?:\s+من\s+\S+)*|تحقق(?:\s+من\s+\S+)*|verify(?:\s+my)?(?:\s+\w+)*)\s*$",
+    re.I,
+)
+
 JS_PANEL_OPEN = """
 (handle) => {
   const vis = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
   const wanted = (handle || '').toLowerCase().replace(/^@/, '');
   if (wanted) {
-    // the open card may live inside div.tk or a modal/sheet container (.ov-box, [role="dialog"], etc.)
-    const containers = Array.from(document.querySelectorAll('div.tk, .ov-box, [role="dialog"], .modal, [class*="modal"], [class*="sheet"]'));
+    const containers = Array.from(document.querySelectorAll('div.tk, .ov-box, [class*="ov-"], [role="dialog"], .modal, [class*="modal"], [class*="sheet"], [class*="drawer"]'));
     const mine = containers.filter(
       (p) => vis(p) && (p.innerText || '').toLowerCase().indexOf('@' + wanted) > -1
     );
@@ -46,10 +50,10 @@ JS_PANEL_OPEN = """
   }
   const steps = Array.from(document.querySelectorAll('.stp, .step, [class*="stp"]')).filter(vis);
   if (steps.length) return true;
-  const checks = Array.from(document.querySelectorAll('[data-go="apicheck"]')).filter(vis);
+  const checks = Array.from(document.querySelectorAll('[data-go="apicheck"], [data-go="cancel"]')).filter(vis);
   if (checks.length) return true;
   const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(
-    (b) => vis(b) && /^\s*(بدء|ابدأ|إبدأ|start|التحقق من متابعتي|verify my follow)/i.test(b.innerText || '')
+    (b) => vis(b) && /^\s*(بدء|ابدأ|إبدأ|start|التحقق|تحقق|verify|إلغاء المهمة)/i.test(b.innerText || '')
   );
   return btns.length > 0;
 }
@@ -97,6 +101,11 @@ class PRSocial:
         self._select_network_filter()
         rounds = 1 if self.ctx.get("browser.low_memory", True) else 3
         self._scroll_tasks(rounds=rounds)
+        try:
+            self.page.evaluate("window.scrollTo(0, 0)")
+            self.page.wait_for_timeout(300)
+        except Exception:  # noqa: BLE001
+            pass
         return True
 
     def _select_network_filter(self) -> None:
@@ -108,14 +117,23 @@ class PRSocial:
             btn = find_first(
                 self.page,
                 [
-                    Spec("css", '[data-platform="instagram"]'),
+                    Spec("css", '[data-platform="instagram"], [data-pl="ig"], [data-p="instagram"]'),
+                    Spec("css", 'button[aria-label*="instagram" i], button:has(.ig)'),
                     Spec("css", 'button:has-text("Instagram")'),
                     Spec("role", "button", name=re.compile(r"^\s*instagram(\s*\d+)?\s*$", re.I)),
                 ],
                 timeout_ms=2200,
             )
             if btn is not None and click_safe(btn, timeout_ms=3000):
-                sleep_jitter(1.0, 1.8)
+                sleep_jitter(0.8, 1.4)
+                for _ in range(8):
+                    try:
+                        txt = self.page.inner_text("body") or ""
+                        if "جار تحميل المهام" not in txt and "جاري تحميل المهام" not in txt:
+                            break
+                    except Exception:  # noqa: BLE001
+                        break
+                    self.page.wait_for_timeout(500)
                 log.info("pr.social: selected Instagram filter tab")
         except Exception:  # noqa: BLE001
             pass
@@ -124,10 +142,8 @@ class PRSocial:
         """Scroll the task list so the campaigns that load later come too."""
         for _ in range(max(0, int(rounds))):
             try:
-                self.page.mouse.wheel(0, 1400)
-                sleep_jitter(0.5, 0.9)
-                self.page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                sleep_jitter(0.4, 0.8)
+                self.page.mouse.wheel(0, 900)
+                sleep_jitter(0.4, 0.7)
             except Exception as exc:  # noqa: BLE001
                 log.debug("the scroll of the task list failed: %s", exc)
                 return
@@ -187,31 +203,32 @@ class PRSocial:
         """Open the card of a task we picked from the list."""
         title = self.page.locator("[data-prbot-card-title='%s']" % card["id"]).first
         container = self.page.locator("[data-prbot-card='%s']" % card["id"]).first
-        target = None
+        candidates = []
         if title.count():
-            target = title
-        elif container.count():
-            target = container
-        if target is None:
+            candidates.append(title)
+        if container.count():
+            candidates.append(container)
+        if not candidates:
             price = card.get("price") or ""
             if price:
                 alt = find_first(self.page, [Spec("text", price)], timeout_ms=4000)
                 if alt is not None and click_safe(alt):
-                    return True
+                    sleep_jitter(1.0, 1.8)
+                    return self.card_open()
             return False
+
+        for target in candidates:
+            if click_safe(target, timeout_ms=8000):
+                sleep_jitter(1.0, 1.8)
+                if self.card_open():
+                    return True
+        # Final fallback: trigger DOM click on the card container directly
         try:
-            target.scroll_into_view_if_needed(timeout=6000)
+            if container.count():
+                container.evaluate("el => el.click()")
+                sleep_jitter(1.2, 2.0)
         except Exception:  # noqa: BLE001
             pass
-        if not click_safe(target, timeout_ms=8000):
-            return False
-        sleep_jitter(1.0, 1.8)
-        if self.card_open():
-            return True
-        # the click may have missed the row: try it one more time
-        log.info("pr.social: the card did not open, clicking the row again")
-        if click_safe(target, timeout_ms=8000):
-            sleep_jitter(1.2, 2.0)
         return self.card_open()
 
     def _task_buttons(self, card_id: str = "") -> list[Any]:
@@ -265,15 +282,16 @@ class PRSocial:
             log.info("pr.social: task already in progress")
             return True
         candidates = []
-        # Prefer buttons inside the open modal/panel before falling back to the list row or page
-        panel_btns = []
+        search_pool = []
         try:
-            panel_loc = self.page.locator(".ov-box, [role='dialog'], div.tk, .modal, [class*='sheet']")
+            panel_loc = self.page.locator(".ov-box, [class*='ov-'], [role='dialog'], div.tk, .modal, [class*='modal'], [class*='sheet'], [class*='drawer']")
             if panel_loc.count():
-                panel_btns = panel_loc.locator("button, a[role=button]").all()[:40]
+                search_pool = [b for b in panel_loc.locator("button, a[role=button]").all()[:60] if b.is_visible()]
         except Exception:  # noqa: BLE001
-            panel_btns = []
-        for btn in (panel_btns or self._task_buttons(card_id)):
+            search_pool = []
+        if not search_pool:
+            search_pool = self._task_buttons("")
+        for btn in search_pool:
             try:
                 if not btn.is_visible():
                     continue
@@ -282,7 +300,7 @@ class PRSocial:
                 continue
             if not re.search(r"(بدء|ابدأ|إبدأ|start)", label, re.I):
                 continue
-            if not (PRICE_RE.search(label) or len(label) < 24):
+            if not (PRICE_RE.search(label) or len(label) < 28):
                 continue
             candidates.append(btn)
 
@@ -300,7 +318,7 @@ class PRSocial:
         if not clicked:
             btn = find_first(
                 self.page,
-                [Spec("role", "button", name=re.compile(r"^\s*(بدء|ابدأ|start)", re.I))],
+                [Spec("role", "button", name=re.compile(r"^\s*(بدء|ابدأ|إبدأ|start)", re.I))],
                 timeout_ms=5000,
             )
             clicked = click_safe(btn) if btn is not None else False
@@ -372,17 +390,21 @@ class PRSocial:
             "remaining": info.get("remaining", ""),
             "followers_n": _num(info.get("followers", "")),
             "remaining_n": _num(info.get("remaining", "")),
+            "has_ig_link": bool(info.get("has_ig_link")),
             "links": links,
         }
 
     def open_task_link(self, context, target: str = "") -> dict[str, str]:
         """Click the task link box / arrow (↗) inside the open panel to capture the real URL."""
         out = {"follow_url": "", "post_url": ""}
+        panel = ".ov-box, [class*='ov-'], [role='dialog'], div.tk, .modal, [class*='modal'], [class*='sheet'], [class*='drawer']"
         selectors = [
-            ".ov-box .lrow a, .ov-box .stp a, [role='dialog'] .lrow a, [role='dialog'] .stp a, div.tk .lrow a, div.tk .stp a",
-            ".ov-box .lrow button, .ov-box .stp button, [role='dialog'] .lrow button, div.tk .lrow button",
-            ".ov-box .stp :is(a, button, [role='button']), [role='dialog'] .stp :is(a, button, [role='button']), div.tk .stp :is(a, button, [role='button'])",
-            ".ov-box :is(a, button, [role='button']):has-text('instagram.c'), [role='dialog'] :is(a, button, [role='button']):has-text('instagram.c'), div.tk :is(a, button, [role='button']):has-text('instagram.c')",
+            f":is({panel}) :is(.lrow, .stp) a",
+            f":is({panel}) :is(.lrow, .stp) button",
+            f":is({panel}) .stp :is(a, button, [role='button'])",
+            f":is({panel}) :is(a, button, [role='button']):has-text('instagram.c')",
+            ":is(.lrow, .stp) :is(a, button, [role='button'])",
+            ":is(a, button, [role='button']):has-text('instagram.c')",
         ]
         candidates = []
         seen_boxes = set()
@@ -635,23 +657,19 @@ class PRSocial:
         while True:
             for selector in selectors:
                 try:
-                    btn = self.page.locator(selector).first
-                    if not btn.count() or not btn.is_visible():
-                        continue
-                    if click_once(btn):
-                        self.page.wait_for_timeout(2500)
-                        log.info("pr.social: 'verify my follow' pressed")
-                        return True
+                    for btn in self.page.locator(selector).locator("visible=true").all()[:6]:
+                        if click_once(btn):
+                            self.page.wait_for_timeout(2500)
+                            log.info("pr.social: 'verify my follow' pressed")
+                            return True
                 except Exception:  # noqa: BLE001
                     continue
             try:
-                text_btn = self.page.locator("button, [role='button']").filter(
-                    has_text=re.compile(r"^\s*(التحقق من متابعتي|verify my follow)\s*$", re.I)
-                ).first
-                if text_btn.count() and text_btn.is_visible() and click_once(text_btn):
-                    self.page.wait_for_timeout(2500)
-                    log.info("pr.social: 'verify my follow' pressed (text)")
-                    return True
+                for text_btn in self.page.locator("button, [role='button']").filter(has_text=CONFIRM_BTN_RE).locator("visible=true").all()[:6]:
+                    if click_once(text_btn):
+                        self.page.wait_for_timeout(2500)
+                        log.info("pr.social: 'verify my follow' pressed (text)")
+                        return True
             except Exception:  # noqa: BLE001
                 pass
             if time.time() >= deadline:
@@ -668,7 +686,7 @@ class PRSocial:
                 break
         btn = find_first(
             self.page,
-            [Spec("role", "button", name=re.compile(r"(التحقق من متابعتي|verify my follow)", re.I))],
+            [Spec("role", "button", name=CONFIRM_BTN_RE)],
             timeout_ms=4000,
         )
         if btn is None:
@@ -682,31 +700,27 @@ class PRSocial:
         return True
 
     def has_confirm_button(self) -> bool:
-        """True when the "verify my follow" button is on the screen."""
+        """True when any visible verify/confirm button is on the screen."""
         try:
-            btn = self.page.locator("[data-go='apicheck']").first
-            if btn.count() and btn.is_visible():
+            if self.page.locator("[data-go='apicheck']").locator("visible=true").count() > 0:
                 return True
         except Exception:  # noqa: BLE001
             pass
         try:
-            btn = self.page.locator("button, [role='button']").filter(
-                has_text=re.compile(r"^\s*(التحقق من متابعتي|verify my follow)\s*$", re.I)
-            ).first
-            return bool(btn.count() and btn.is_visible())
+            return self.page.locator("button, [role='button']").filter(has_text=CONFIRM_BTN_RE).locator("visible=true").count() > 0
         except Exception:  # noqa: BLE001
             return False
 
     def has_start_button(self, card_id: str = "") -> bool:
         """Non-blocking check whether a visible 'بدء / start' button is shown."""
-        for btn in self._task_buttons(card_id):
+        for btn in self._task_buttons(""):
             try:
                 if not btn.is_visible():
                     continue
                 label = (btn.inner_text() or "").strip()
             except Exception:  # noqa: BLE001
                 continue
-            if re.search(r"(بدء|ابدأ|إبدأ|start)", label, re.I) and (PRICE_RE.search(label) or len(label) < 24):
+            if re.search(r"(بدء|ابدأ|إبدأ|start)", label, re.I) and (PRICE_RE.search(label) or len(label) < 28):
                 return True
         return False
 

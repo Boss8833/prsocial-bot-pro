@@ -7,7 +7,7 @@
   const busyRe = /(قيد التنفيذ|جار التحقق|جاري التحقق|verifying|in progress)/i;
   const typeRe = /(متابعة على|إعجاب على|اشتراك في|رفع|تقييم)\s*[A-Za-z\u0600-\u06FF]+/;
   const squash = (s) => (s || '').replace(/[\u200e\u200f\u2066-\u2069]/g, '').replace(/\s+/g, ' ').trim();
-  const out = {found: false, reward: '', handles: [], links: [], text: '', status: 'new', title: '', target: '', steps: []};
+  const out = {found: false, reward: '', handles: [], links: [], text: '', status: 'new', title: '', target: '', steps: [], has_ig_link: false};
   const all = Array.from(document.querySelectorAll('*')).filter(el => {
     const tag = el.tagName;
     return tag !== 'SCRIPT' && tag !== 'STYLE' && tag !== 'NOSCRIPT';
@@ -22,12 +22,12 @@
   let root = null;
   let panel = null;
   const vis = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
-  const isModalContainer = (el) => !!(el && el.closest && el.closest('.ov-box, [role="dialog"], .modal, [class*="modal"], [class*="sheet"]'));
+  const isModalContainer = (el) => !!(el && el.closest && el.closest('.ov-box, [class*="ov-"], [role="dialog"], .modal, [class*="modal"], [class*="sheet"], [class*="drawer"]'));
   const score = (el) => {
     if (!el || !vis(el)) return -1;
     const steps = el.querySelectorAll('.stp, .step, [class*="stp"]').length;
     const links = el.querySelectorAll('a[href]').length;
-    const hasCheck = !!el.querySelector('[data-go="apicheck"]');
+    const hasCheck = !!el.querySelector('[data-go="apicheck"], [data-go="cancel"]');
     const hasTk = el.classList && el.classList.contains('tk') ? 1 : 0;
     const title = el.querySelector('h2, .m-title, [class*="title" i]');
     const modalBonus = isModalContainer(el) ? 50 : 0;
@@ -43,10 +43,10 @@
       n = n.parentElement;
     }
   });
-  const modalRoots = Array.from(document.querySelectorAll('.ov-box, [role="dialog"], .modal, [class*="modal"], [class*="sheet"], div.tk')).filter(el => {
+  const modalRoots = Array.from(document.querySelectorAll('.ov-box, [class*="ov-"], [role="dialog"], .modal, [class*="modal"], [class*="sheet"], [class*="drawer"], div.tk')).filter(el => {
     if (!vis(el)) return false;
     const t = squash(el.innerText || '');
-    return t.length > 20 && t.length < 4000 && (t.indexOf('المكافأة') > -1 || !!el.querySelector('.stp, [data-go="apicheck"]'));
+    return t.length > 20 && t.length < 4000 && (t.indexOf('المكافأة') > -1 || !!el.querySelector('.stp, [data-go="apicheck"], [data-go="cancel"]'));
   });
 
   // 2) the start button (the site calls it بدء)
@@ -101,7 +101,7 @@
   }
   out.reward = (text.match(priceRe) || [''])[0];
   const numOf = (label) => {
-    const mm = text.match(new RegExp(label + '\\s*[:\\s]\\s*([\\d.,\\s]+[\\d])'));
+    const mm = text.match(new RegExp(label + '\\s*[:\\s]\\s*([\\d.,\\s]+)'));
     if (!mm) return '';
     const digits = mm[1].replace(/[^\d.]/g, '');
     return digits ? digits : '';
@@ -177,6 +177,7 @@
     links: Array.from(s.querySelectorAll('a[href]')).map(a => ({href: a.getAttribute('href') || '', text: squash(a.innerText || '')}))
   })).filter(s => s.text);
 
+  if (/www\.instagram\.c/i.test(text) || /instagram\.com\//i.test(root.innerHTML || '')) out.has_ig_link = true;
   if (doneRe.test(text)) out.status = 'done';
   else if (busyRe.test(text)) out.status = 'busy';
   return out;

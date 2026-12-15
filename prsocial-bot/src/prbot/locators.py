@@ -84,6 +84,11 @@ def find_first(page, specs: list[Spec], timeout_ms: int = 8000, required: bool =
     for spec in specs:
         try:
             loc = spec.locator(page)
+            visible_loc = loc.locator("visible=true")
+            if visible_loc.count():
+                candidate = visible_loc.first
+                candidate.wait_for(state="visible", timeout=per)
+                return candidate
             candidate = loc.first
             candidate.wait_for(state="visible", timeout=per)
             return candidate
@@ -134,14 +139,24 @@ def _human_move(locator) -> None:
         pass
 
 
-def click_safe(locator, timeout_ms: int = 8000) -> bool:
-    """Click an element, tolerating overlays and detached nodes."""
-    if locator is None:
-        return False
+def _scroll_center(locator, timeout_ms: int = 8000) -> None:
+    """Scroll element to viewport center so sticky headers/footers do not cover it."""
+    try:
+        locator.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+        return
+    except Exception:  # noqa: BLE001
+        pass
     try:
         locator.scroll_into_view_if_needed(timeout=timeout_ms)
     except Exception:  # noqa: BLE001
         pass
+
+
+def click_safe(locator, timeout_ms: int = 8000) -> bool:
+    """Click an element, tolerating overlays and detached nodes."""
+    if locator is None:
+        return False
+    _scroll_center(locator, timeout_ms=timeout_ms)
     _human_move(locator)
     for attempt in range(3):
         try:
@@ -170,10 +185,7 @@ def click_once(locator, timeout_ms: int = 8000) -> bool:
     """
     if locator is None:
         return False
-    try:
-        locator.scroll_into_view_if_needed(timeout=timeout_ms)
-    except Exception:  # noqa: BLE001
-        pass
+    _scroll_center(locator, timeout_ms=timeout_ms)
     _human_move(locator)
     try:
         locator.click(timeout=timeout_ms, no_wait_after=True)
