@@ -14,5 +14,9 @@ services:
         sync: false
       - key: PRBOT_IG_SESSIONID
         sync: false
+      - key: PRBOT_IG_USERNAME
+        sync: false
+      - key: PRBOT_IG_PASSWORD
+        sync: false
       - key: PRBOT_PROXY
         sync: false

@@ -321,6 +321,36 @@ def _instagram_logged_in(page, timeout_sec: int = 30) -> bool:
     return False
 
 
+def _dismiss_ig_cookies(page) -> None:
+    for pat in (
+        r"السماح بكل ملفات",
+        r"Allow all cookies",
+        r"Accept all",
+        r"Decline optional cookies",
+        r"رفض ملفات تعريف الارتباط",
+    ):
+        try:
+            btn = page.get_by_role("button", name=re.compile(pat, re.I)).first
+            if btn.count() and btn.is_visible():
+                click_safe(btn, timeout_ms=3000)
+                page.wait_for_timeout(1200)
+                return
+        except Exception:  # noqa: BLE001
+            continue
+
+
+def _dismiss_ig_save_info(page) -> None:
+    for pat in (r"^\s*(Not now|ليس الآن)\s*$",):
+        try:
+            btn = page.locator("button, [role='button']").filter(has_text=re.compile(pat, re.I)).first
+            if btn.count() and btn.is_visible():
+                click_safe(btn, timeout_ms=3000)
+                page.wait_for_timeout(1000)
+                return
+        except Exception:  # noqa: BLE001
+            continue
+
+
 def login_instagram(page, ctx, notifier: Notifier, state_dir: str) -> bool:
     """Sign in to Instagram (username + password, optional 2FA / checkpoint)."""
     base = ctx.get("instagram.base_url", "https://www.instagram.com").rstrip("/")
@@ -329,6 +359,7 @@ def login_instagram(page, ctx, notifier: Notifier, state_dir: str) -> bool:
     log.info("instagram: opening %s", base)
     page.goto(base + "/", wait_until="domcontentloaded")
     page.wait_for_timeout(2500)
+    _dismiss_ig_cookies(page)
 
     if _instagram_logged_in(page):
         log.info("instagram: existing session is still valid")
@@ -349,18 +380,27 @@ def login_instagram(page, ctx, notifier: Notifier, state_dir: str) -> bool:
         return False
 
     page.goto(base + "/accounts/login/", wait_until="domcontentloaded")
-    page.wait_for_timeout(1500)
+    page.wait_for_timeout(2000)
+    _dismiss_ig_cookies(page)
 
     if not _fill_any(page, IG_USER_SPECS, username):
         log.error("instagram: username field not found")
         dump_dom(page, state_dir, "ig_login_no_field")
         return False
     _fill_any(page, IG_PASS_SPECS, password)
-    _submit(page, ["Log in", "تسجيل الدخول", "دخول", "Log in", "Continue"])
+    page.wait_for_timeout(600)
+    exact_btn = page.locator("button, [role='button']").filter(
+        has_text=re.compile(r"^\s*(Log in|تسجيل الدخول|دخول)\s*$", re.I)
+    ).first
+    if exact_btn.count() and exact_btn.is_visible():
+        click_safe(exact_btn, timeout_ms=5000)
+    else:
+        _submit(page, ["^Log in$", "^تسجيل الدخول$", "^دخول$"])
 
     deadline = time.time() + 90
     while time.time() < deadline:
-        if _instagram_logged_in(page):
+        _dismiss_ig_save_info(page)
+        if _instagram_logged_in(page, timeout_sec=5):
             log.info("instagram: signed in")
             return True
         if "recaptcha" in (page.url or "").lower() or "auth_platform" in (page.url or "").lower():
@@ -376,6 +416,16 @@ def login_instagram(page, ctx, notifier: Notifier, state_dir: str) -> bool:
             dump_dom(page, state_dir, "ig_captcha")
             return False
         body = page_text(page).lower()
+        if any(w in body for w in (
+            "معلومات تسجيل الدخول التي أدخلتها غير صحيحة",
+            "password was incorrect",
+            "doesn't belong to an account",
+            "لا ينتمي إلى حساب",
+        )):
+            log.error("instagram: username or password was rejected by Instagram")
+            dump_dom(page, state_dir, "ig_bad_credentials")
+            notifier.send("Instagram rejected the username/password. Check credentials.")
+            return False
         checkpoint_words = [
             "confirm it", "confirm it's you", "suspicious", "checkpoint",
             "رمز التحقق", "أدخل الرمز", "رمز أرسلناه", "تأكيد هويتك",

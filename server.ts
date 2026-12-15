@@ -74,13 +74,37 @@ function bootstrapFromEnv(): void {
   ensureDirsAndConfig();
 
   const envProxy = String(process.env.PRBOT_PROXY || "").trim();
-  if (envProxy) {
+  const envIgUser = String(process.env.PRBOT_IG_USERNAME || "").trim();
+  const envIgPass = String(process.env.PRBOT_IG_PASSWORD || "").trim();
+  const envIgTotp = String(process.env.PRBOT_IG_TOTP_SECRET || "").trim();
+  const envPrUser = String(process.env.PRBOT_PR_USERNAME || "").trim();
+  const envPrPass = String(process.env.PRBOT_PR_PASSWORD || "").trim();
+
+  if (envProxy || envIgUser || envIgPass || envIgTotp || envPrUser || envPrPass) {
     const cfg = getConfigData();
-    const browser = ((cfg.browser || {}) as Record<string, unknown>);
-    if (!String(browser.proxy || "").trim()) {
-      const merged = deepMerge(cfg, { browser: { proxy: envProxy } });
+    const browser = (cfg.browser || {}) as Record<string, unknown>;
+    const ig = (cfg.instagram || {}) as Record<string, unknown>;
+    const pr = (cfg.prsocial || {}) as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+
+    if (envProxy && !String(browser.proxy || "").trim()) {
+      patch.browser = { proxy: envProxy };
+    }
+    const igPatch: Record<string, unknown> = {};
+    if (envIgUser && !String(ig.username || "").trim()) igPatch.username = envIgUser;
+    if (envIgPass && !String(ig.password || "").trim()) igPatch.password = envIgPass;
+    if (envIgTotp && !String(ig.totp_secret || "").trim()) igPatch.totp_secret = envIgTotp;
+    if (Object.keys(igPatch).length > 0) patch.instagram = igPatch;
+
+    const prPatch: Record<string, unknown> = {};
+    if (envPrUser && !String(pr.username || "").trim()) prPatch.username = envPrUser;
+    if (envPrPass && !String(pr.password || "").trim()) prPatch.password = envPrPass;
+    if (Object.keys(prPatch).length > 0) patch.prsocial = prPatch;
+
+    if (Object.keys(patch).length > 0) {
+      const merged = deepMerge(cfg, patch);
       fs.writeFileSync(CONFIG_PATH, JSON.stringify(merged, null, 2), "utf8");
-      appendLogLine("env-bootstrap: configured browser proxy from PRBOT_PROXY");
+      appendLogLine("env-bootstrap: seeded configuration from environment variables");
     }
   }
 
