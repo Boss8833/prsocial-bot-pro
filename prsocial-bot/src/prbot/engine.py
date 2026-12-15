@@ -42,6 +42,7 @@ class Engine:
         self._last_target = ""
         self.state = "starting"
         self._refused = False
+        self._fast_next_modal: Optional[dict[str, Any]] = None
         self._last_diagnosis = ""
         self._last_diagnosis_at = 0.0
         # handles of the tasks the platform already holds (running or under
@@ -428,14 +429,17 @@ class Engine:
         return "timeout"
 
     # ------------------------------------------------------------------ one task
-    def run_one(self, card: dict[str, Any]) -> str:
+    def run_one(self, card: dict[str, Any], modal_already_open: bool = False) -> str:
         """Execute a single task. Returns the final status string."""
         started = time.time()
         self._refused = False
         target = (card.get("handles") or [""])[0]
         reward = 0.0
         try:
-            if not self.prs.open_card(card):
+            opened = (
+                modal_already_open and (self.prs.card_open() or self.prs._modal_open())
+            ) or self.prs.open_card(card)
+            if not opened:
                 log.warning("the card of the task did not open, skipping it")
                 self.ledger.record(
                     "skipped", network="instagram", action="follow+like",
@@ -443,7 +447,7 @@ class Engine:
                     detail="the card of the task did not open",
                 )
                 return "skipped"
-            self.prs.page.wait_for_timeout(800)
+            self.prs.page.wait_for_timeout(600 if modal_already_open else 800)
             picked = (card.get("handles") or [""])[0].lstrip("@")
 
             if (
@@ -685,6 +689,10 @@ class Engine:
                 self.ledger.record("failed", network="instagram", action="follow+like", target=target,
                                    reward=0.0, detail="verification %s" % status,
                                    duration_sec=time.time() - started)
+            if status == "reviewing":
+                st_now = self.prs.perceive(target)
+                if st_now.get("next_buttons"):
+                    return status
             self.prs.close_modal()
             return status
         except Exception as exc:  # noqa: BLE001
@@ -965,6 +973,7 @@ class Engine:
 
         self._open_tasks_safe()
         idle_rounds = 0
+        self._fast_next_modal = None
         while True:
             if max_tasks and done >= max_tasks:
                 self.stop_reason = "reached max tasks (%d)" % max_tasks
@@ -985,188 +994,220 @@ class Engine:
                         step=10,
                     )
                     errors = 0
+                    self._fast_next_modal = None
                     self._open_tasks_safe()
                     continue
                 self.stop_reason = "too many consecutive errors"
                 break
 
-            # 1) money that arrived for a task the platform reviewed
-            try:
-                paid = self.reconcile_reviews()
-            except Exception as exc:  # noqa: BLE001
-                log.debug("the review reconciliation failed: %s", exc)
-                paid = 0
-            if paid:
-                log.info("engine: %d task(s) were paid by the platform", paid)
+            fast_card = self._fast_next_modal
+            self._fast_next_modal = None
+            card = None
+            modal_open = False
+            if fast_card:
+                if not self.ensure_instagram():
+                    try:
+                        self.prs.close_modal()
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    card = fast_card
+                    modal_open = True
 
-            # 2) a task that is still running blocks the next one
-            try:
-                pending = self.prs.pending_tasks()
-            except Exception as exc:  # noqa: BLE001
-                log.warning("could not read the pending tasks: %s", exc)
-                pending = []
-            if pending:
-                names = ", ".join(str(t.get("handle") or "?") for t in pending[:3])
-                if not self.runner.get("confirm_without_instagram", False) and not self.ensure_instagram():
-                    wait = max(30, int(self.runner.get("ig_retry_sec", 60)))
-                    log.warning("engine: pending task (%s) waiting for live instagram session before verifying", names)
+            if card is None:
+                # 1) money that arrived for a task the platform reviewed
+                try:
+                    paid = self.reconcile_reviews()
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("the review reconciliation failed: %s", exc)
+                    paid = 0
+                if paid:
+                    log.info("engine: %d task(s) were paid by the platform", paid)
+
+                # 2) a task that is still running blocks the next one
+                try:
+                    pending = self.prs.pending_tasks()
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("could not read the pending tasks: %s", exc)
+                    pending = []
+                if pending:
+                    names = ", ".join(str(t.get("handle") or "?") for t in pending[:3])
+                    if not self.runner.get("confirm_without_instagram", False) and not self.ensure_instagram():
+                        wait = max(30, int(self.runner.get("ig_retry_sec", 60)))
+                        log.warning("engine: pending task (%s) waiting for live instagram session before verifying", names)
+                        self._wait_until(
+                            wait,
+                            check=self.ensure_instagram,
+                            state="waiting_instagram",
+                            reason="بانتظار جلسة إنستجرام لتنفيذ المتابعة قبل الضغط على التحقق (%s)" % names,
+                            step=10,
+                        )
+                        continue
+                    log.info("engine: %d task(s) not finished yet (%s) - finishing them first",
+                             len(pending), names)
+                    self.write_status("finishing", "%d task(s) not finished yet" % len(pending))
+                    self.resume_pending()
+                    self._wait_until(
+                        int(self.runner.get("idle_poll_sec", 60)),
+                        check=lambda: self._pending_count() == 0,
+                        state="finishing",
+                        reason="%d task(s) not finished yet" % len(pending),
+                        step=15,
+                    )
+                    continue
+
+                # 2b) the platform only lets the account keep a few tasks open
+                #     (running + under review).  When that number is reached it
+                #     refuses every new task with "كل الأماكن محجوزة", so the
+                #     bot waits for the review to be paid instead of hammering
+                try:
+                    open_tasks = self.prs.open_task_count()
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("could not count the open tasks: %s", exc)
+                    open_tasks = 0
+                self._open_tasks = open_tasks
+                max_open = int(self.runner.get("max_open_tasks", 10) or 0)
+                if max_open and open_tasks >= max_open:
+                    log.warning(
+                        "engine: %d task(s) are under review (the soft limit is %d) "
+                        "- the bot tries the list anyway",
+                        open_tasks, max_open,
+                    )
+                    self.write_status(
+                        "working",
+                        "%d task(s) under review, the bot keeps trying the list"
+                        % open_tasks,
+                    )
+
+                # 3) no task can be started without a live instagram session
+                if not self.ensure_instagram():
+                    wait = max(30, int(self.runner.get("ig_retry_sec", 120)))
+                    log.warning("engine: instagram is not available (%s) - waiting %ds",
+                                self.ig_error or "no session", wait)
+                    reason = self._diagnose(
+                        "instagram is not available (%s)" % (self.ig_error or "no session")
+                    )
+                    if not self._ig_notified:
+                        self._ig_notified = True
+                        self.notifier.send(
+                            "PR.SOCIAL: جلسة انستجرام مش شغالة (%s). البوت هيفضل شغال "
+                            "وهيستنى لحد ما تتجدد." % (self.ig_error or "no session")
+                        )
                     self._wait_until(
                         wait,
                         check=self.ensure_instagram,
                         state="waiting_instagram",
-                        reason="بانتظار جلسة إنستجرام لتنفيذ المتابعة قبل الضغط على التحقق (%s)" % names,
+                        reason=reason,
                         step=10,
                     )
                     continue
-                log.info("engine: %d task(s) not finished yet (%s) - finishing them first",
-                         len(pending), names)
-                self.write_status("finishing", "%d task(s) not finished yet" % len(pending))
-                self.resume_pending()
-                self._wait_until(
-                    int(self.runner.get("idle_poll_sec", 60)),
-                    check=lambda: self._pending_count() == 0,
-                    state="finishing",
-                    reason="%d task(s) not finished yet" % len(pending),
-                    step=15,
-                )
-                continue
+                self._ig_notified = False
 
-            # 2b) the platform only lets the account keep a few tasks open
-            #     (running + under review).  When that number is reached it
-            #     refuses every new task with "كل الأماكن محجوزة", so the
-            #     bot waits for the review to be paid instead of hammering
-            try:
-                open_tasks = self.prs.open_task_count()
-            except Exception as exc:  # noqa: BLE001
-                log.debug("could not count the open tasks: %s", exc)
-                open_tasks = 0
-            self._open_tasks = open_tasks
-            max_open = int(self.runner.get("max_open_tasks", 10) or 0)
-            if max_open and open_tasks >= max_open:
-                # A lot of tasks are under review.  That is not a reason to
-                # sit still: the list of campaigns is refreshed all the time
-                # and a fresh one can be started while the old ones are
-                # reviewed.  The platform decides - if it refuses, the bot
-                # moves to the next campaign and waits a little.
-                log.warning(
-                    "engine: %d task(s) are under review (the soft limit is %d) "
-                    "- the bot tries the list anyway",
-                    open_tasks, max_open,
-                )
-                self.write_status(
-                    "working",
-                    "%d task(s) under review, the bot keeps trying the list"
-                    % open_tasks,
-                )
+                # the pending check moved us to /my-tasks, go back to the list
+                if not self._open_tasks_safe():
+                    self._wait_until(60, check=self._open_tasks_safe, state="waiting_platform", reason="reconnecting to pr.social", step=15)
+                    continue
 
-            # 3) no task can be started without a live instagram session
-            if not self.ensure_instagram():
-                wait = max(30, int(self.runner.get("ig_retry_sec", 120)))
-                log.warning("engine: instagram is not available (%s) - waiting %ds",
-                            self.ig_error or "no session", wait)
-                reason = self._diagnose(
-                    "instagram is not available (%s)" % (self.ig_error or "no session")
-                )
-                if not self._ig_notified:
-                    self._ig_notified = True
-                    self.notifier.send(
-                        "PR.SOCIAL: جلسة انستجرام مش شغالة (%s). البوت هيفضل شغال "
-                        "وهيستنى لحد ما تتجدد." % (self.ig_error or "no session")
+                # 4) the limit of the hour comes first: the platform shows the
+                #    countdown next to the tasks, so the bot has to look for it
+                #    before it picks anything
+                limit = self.prs.limit_state()
+                if limit.get("limited"):
+                    minutes = int(limit.get("minutes") or 5)
+                    log.warning(
+                        "engine: hourly limit reached (%s) - waiting %s minute(s)",
+                        limit.get("text") or "الحد الأقصى", minutes,
                     )
-                self._wait_until(
-                    wait,
-                    check=self.ensure_instagram,
-                    state="waiting_instagram",
-                    reason=reason,
-                    step=10,
-                )
-                continue
-            self._ig_notified = False
+                    self.notifier.send(
+                        "PR.SOCIAL: وصلنا لحد التنفيذ في الساعة (%s) - البوت هيستنى %s دقيقة."
+                        % (limit.get("text") or "حد الساعة", minutes)
+                    )
+                    self.write_status("waiting_limit", limit.get("text") or "the hourly limit")
+                    stop_at = time.time() + min(max(minutes, 1), 90) * 60 + 150
 
-            # the pending check moved us to /my-tasks, go back to the list
-            if not self._open_tasks_safe():
-                self._wait_until(60, check=self._open_tasks_safe, state="waiting_platform", reason="reconnecting to pr.social", step=15)
-                continue
+                    def _limit_over() -> bool:
+                        try:
+                            self.prs.open_tasks()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return not self.prs.limit_state().get("limited")
 
-            # 4) the limit of the hour comes first: the platform shows the
-            #    countdown next to the tasks, so the bot has to look for it
-            #    before it picks anything
-            limit = self.prs.limit_state()
-            if limit.get("limited"):
-                minutes = int(limit.get("minutes") or 5)
-                log.warning(
-                    "engine: hourly limit reached (%s) - waiting %s minute(s)",
-                    limit.get("text") or "الحد الأقصى", minutes,
-                )
-                self.notifier.send(
-                    "PR.SOCIAL: وصلنا لحد التنفيذ في الساعة (%s) - البوت هيستنى %s دقيقة."
-                    % (limit.get("text") or "حد الساعة", minutes)
-                )
-                self.write_status("waiting_limit", limit.get("text") or "the hourly limit")
-                stop_at = time.time() + min(max(minutes, 1), 90) * 60 + 150
+                    self._wait_until(
+                        max(0.0, stop_at - time.time()),
+                        check=_limit_over,
+                        state="waiting_limit",
+                        reason=limit.get("text") or "the hourly limit",
+                        step=20,
+                    )
+                    log.info("engine: the limit is over, back to the tasks")
+                    continue
 
-                def _limit_over() -> bool:
-                    try:
-                        self.prs.open_tasks()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    return not self.prs.limit_state().get("limited")
+                st_tasks = self.prs.perceive("")
+                cnt_btns = st_tasks.get("continue_buttons") or []
+                if cnt_btns:
+                    log.info("engine: active 'مواصلة' banner on /tasks (%s) - clicking to resume", cnt_btns[0].get("context", "")[:70])
+                    if brain.click_hit(self.prs.page, cnt_btns[0].get("hit", "")):
+                        self.prs.page.wait_for_timeout(1200)
+                        c_after = brain.wait_settled(self.prs.page, "", timeout_sec=4.0, require_content=False)
+                        c_modal = c_after.get("modal") or {}
+                        if c_modal.get("open"):
+                            c_steps = self.prs.read_steps()
+                            c_handle = str(c_steps.get("target") or c_modal.get("handle") or "").lstrip("@")
+                            c_reward = float(c_steps.get("reward") or 0.0)
+                            card = {
+                                "id": "",
+                                "handles": [c_handle] if c_handle else [""],
+                                "price": "$%s" % c_reward,
+                                "network": "instagram",
+                            }
+                            modal_open = True
 
-                self._wait_until(
-                    max(0.0, stop_at - time.time()),
-                    check=_limit_over,
-                    state="waiting_limit",
-                    reason=limit.get("text") or "the hourly limit",
-                    step=20,
-                )
-                log.info("engine: the limit is over, back to the tasks")
-                continue
+                if card is None:
+                    cards = self.prs.list_cards()
+                    card = self.prs.pick_card(
+                        cards, min_reward, self.runner.get("networks"),
+                        self.done_targets | self.busy_handles,
+                    )
+                if card is None:
+                    # 1) the account is restricted? wait for the platform
+                    note = self.prs.restriction()
+                    if note:
+                        can_wait = self.runner.get("wait_when_restricted", True)
+                        if can_wait and (deadline is None or time.time() < deadline):
+                            wait = max(30, int(self.runner.get("restricted_poll_sec", 120)))
+                            log.warning("engine: account restricted, waiting %ds for the platform: %s", wait, note)
+                            self.notifier.send("PR.SOCIAL: الحساب مقيّد (%s)، البوت بيستنى رفع التقييد." % note)
+                            time.sleep(wait)
+                            self._open_tasks_safe()
+                            continue
+                        self.stop_reason = "account restricted: %s" % note
+                        log.warning("engine: %s", self.stop_reason)
+                        self.write_status("restricted", note)
+                        break
 
-            cards = self.prs.list_cards()
-            card = self.prs.pick_card(
-                cards, min_reward, self.runner.get("networks"),
-                self.done_targets | self.busy_handles,
-            )
-            if card is None:
-                # 1) the account is restricted? wait for the platform
-                note = self.prs.restriction()
-                if note:
-                    can_wait = self.runner.get("wait_when_restricted", True)
-                    if can_wait and (deadline is None or time.time() < deadline):
-                        wait = max(30, int(self.runner.get("restricted_poll_sec", 120)))
-                        log.warning("engine: account restricted, waiting %ds for the platform: %s", wait, note)
-                        self.notifier.send("PR.SOCIAL: الحساب مقيّد (%s)، البوت بيستنى رفع التقييد." % note)
-                        time.sleep(wait)
-                        self._open_tasks_safe()
-                        continue
-                    self.stop_reason = "account restricted: %s" % note
-                    log.warning("engine: %s", self.stop_reason)
-                    self.write_status("restricted", note)
-                    break
-
-                # 3) no task right now: keep checking, the list refreshes all
-                #    the time and the bot must not give up on it
-                idle_rounds += 1
-                if self.runner.get("stop_when_no_tasks", False) and idle_rounds >= 5:
-                    self.stop_reason = "no tasks left"
-                    break
-                poll = float(self.runner.get("idle_poll_sec", 60))
-                ceiling = float(self.runner.get("idle_max_sec", 180))
-                wait = min(ceiling, poll * min(idle_rounds, 4))
-                log.info("no task available (idle round %d) - checking again in %ds", idle_rounds, wait)
-                self._wait_until(
-                    wait,
-                    check=self._tasks_ready,
-                    state="idle",
-                    reason="no task available right now",
-                    step=20,
-                )
-                continue
+                    # 3) no task right now: keep checking, the list refreshes all
+                    #    the time and the bot must not give up on it
+                    idle_rounds += 1
+                    if self.runner.get("stop_when_no_tasks", False) and idle_rounds >= 5:
+                        self.stop_reason = "no tasks left"
+                        break
+                    poll = float(self.runner.get("idle_poll_sec", 60))
+                    ceiling = float(self.runner.get("idle_max_sec", 180))
+                    wait = min(ceiling, poll * min(idle_rounds, 4))
+                    log.info("no task available (idle round %d) - checking again in %ds", idle_rounds, wait)
+                    self._wait_until(
+                        wait,
+                        check=self._tasks_ready,
+                        state="idle",
+                        reason="no task available right now",
+                        step=20,
+                    )
+                    continue
 
             idle_rounds = 0
             self._last_target = str((card.get("handles") or [""])[0])
             try:
-                status = self.run_one(card)
+                status = self.run_one(card, modal_already_open=modal_open)
             except Exception as exc:  # noqa: BLE001
                 # one broken page must not end the window: the task is
                 # counted as an error and the bot goes on with the next one
@@ -1275,8 +1316,36 @@ class Engine:
                 errors += 1
             gc.collect()
             if status == "reviewing":
-                sleep_jitter(1.5, 3.0)
+                will_stop = (
+                    (max_tasks and done >= max_tasks)
+                    or (deadline and time.time() >= deadline)
+                    or (target_balance and self.ledger.stats().get("earned", 0) >= target_balance)
+                )
+                if not will_stop and (done % 5 != 0):
+                    nxt_res = brain.click_next_task(self.prs.page)
+                    nxt_state = nxt_res.get("state") or {}
+                    nxt_modal = nxt_state.get("modal") or {}
+                    if nxt_res.get("clicked") and nxt_modal.get("open") and (nxt_modal.get("has_start") or nxt_modal.get("has_verify")):
+                        nxt_steps = self.prs.read_steps()
+                        nxt_handle = str(nxt_steps.get("target") or nxt_modal.get("handle") or "").lstrip("@")
+                        nxt_reward = float(nxt_steps.get("reward") or 0.0)
+                        if nxt_handle and nxt_handle.lower() not in (self.done_targets | self.busy_handles) and nxt_reward >= min_reward:
+                            self._fast_next_modal = {
+                                "id": "",
+                                "handles": [nxt_handle],
+                                "price": "$%s" % nxt_reward,
+                                "network": "instagram",
+                            }
+                            log.info("engine: next task @%s opened via 'المهمة التالية' ($%s)", nxt_handle, nxt_reward)
+                        else:
+                            self.prs.close_modal()
+                    else:
+                        self.prs.close_modal()
+                else:
+                    self.prs.close_modal()
+                sleep_jitter(1.2, 2.5)
             else:
+                self.prs.close_modal()
                 sleep_jitter(delay_min, delay_max)
 
         stats = self.ledger.stats()

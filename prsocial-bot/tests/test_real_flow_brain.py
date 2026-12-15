@@ -55,6 +55,56 @@ class BrainHandler(BaseHTTPRequestHandler):
         if path == "/login":
             return self._send("<!doctype html><body><script>location.href='/tasks';</script></body>")
         if path == "/tasks":
+            if SCENARIO["mode"] == "tasks_continue_next":
+                # Screenshots 340 -> 341 -> 342:
+                # 1) Refreshed /tasks shows top banner 'مهمة قيد التنفيذ' + truncated handle '...iliatopuria' + 'مواصلة' button
+                # 2) Clicking 'مواصلة' opens modal with '@iliatopuria' and 'التحقق من متابعتي'
+                # 3) Clicking 'التحقق من متابعتي' opens 'قيد المراجعة' + 'تستغرق المراجعة عادةً حتى 60 دقيقة.' + 'المهمة التالية ←'
+                # 4) Clicking 'المهمة التالية ←' opens next task modal (@eterna_dj, بدء $0.0043)
+                html = """<!doctype html><html dir="rtl" lang="ar"><body>
+                <div class="active-banner" style="background:#2b211a;color:#fff;padding:12px;border-radius:14px;">
+                  <div>مهمة قيد التنفيذ</div>
+                  <div>...iliatopuria · متابعة على Instagram</div>
+                  <button type="button" onclick="openResumeModal()">مواصلة</button>
+                </div>
+                <div class="tcard" data-id="t_next">متابعة على Instagram @eterna_dj $0.0043</div>
+                <div id="modal-root"></div>
+                <script>
+                function openResumeModal(){
+                  document.getElementById('modal-root').innerHTML =
+                    '<div class="ov-box" role="dialog">'
+                    + '<h2>متابعة على Instagram</h2>'
+                    + '<span class="chip warn">قيد التنفيذ</span>'
+                    + '<p>@iliatopuria</p>'
+                    + '<p>الحساب @lasttime3388</p>'
+                    + '<p>المكافأة $0.0024</p>'
+                    + '<button id="vbtn" class="btn-p" onclick="doVerify()">التحقق من متابعتي</button>'
+                    + '</div>';
+                }
+                async function doVerify(){
+                  await fetch('/api/verify/iliatopuria', {method:'POST'});
+                  document.getElementById('modal-root').innerHTML =
+                    '<div class="ov-box" role="dialog">'
+                    + '<h2>قيد المراجعة</h2>'
+                    + '<span class="chip warn">قيد المراجعة</span>'
+                    + '<p>@iliatopuria</p>'
+                    + '<p>نتحقق بأنفسنا. لا حاجة إلى لقطة شاشة.</p>'
+                    + '<p>تستغرق المراجعة عادةً حتى 60 دقيقة.</p>'
+                    + '<p>تُضاف المكافأة إلى رصيدك بعد القبول.</p>'
+                    + '<button type="button" onclick="openNextTask()">المهمة التالية ←</button>'
+                    + '</div>';
+                }
+                function openNextTask(){
+                  document.getElementById('modal-root').innerHTML =
+                    '<div class="ov-box" role="dialog">'
+                    + '<h2>متابعة على Instagram</h2>'
+                    + '<p><bdi>@eterna_dj</bdi></p>'
+                    + '<p>المكافأة $0.0043</p>'
+                    + '<button type="button" class="btn-p">بدء $0.0043</button>'
+                    + '</div>';
+                }
+                </script></body></html>"""
+                return self._send(html)
             if SCENARIO["mode"] == "tasks_banner":
                 # Video 339_a3c6662f.mp4 style: active card on /tasks opens modal with 'التحقق من متابعتي'
                 # and clicking Verify transitions straight to 'تم الإرسال للمراجعة' + 'قيد المراجعة'.
@@ -204,6 +254,23 @@ def main() -> int:
         elapsed3 = time.time() - t2
         check("Case 3 reports not_found cleanly", res3["status"] == "not_found", res3)
         check("Case 3 failed fast (<25s, not 300s)", elapsed3 < 25, elapsed3)
+
+        # Case 4: Exact screenshots 340 -> 341 -> 342 ('مواصلة' -> 'التحقق من متابعتي' -> 'قيد المراجعة' -> 'المهمة التالية')
+        from prbot import brain
+
+        SCENARIO["mode"] = "tasks_continue_next"
+        page.goto(base + "/ext")
+        t3 = time.time()
+        res4 = prs.return_and_confirm("iliatopuria", check_tasks_first=True)
+        elapsed4 = time.time() - t3
+        check("Case 4 clicked 'مواصلة' & verified @iliatopuria", res4["status"] == "confirmed", res4)
+        check("Case 4 verified @iliatopuria API hit", "iliatopuria" in SCENARIO["verified"], SCENARIO["verified"])
+        check("Case 4 sees submitted_review modal", res4["verdict"] == "submitted_review", res4)
+        nxt = brain.click_next_task(page)
+        nxt_modal = (nxt.get("state") or {}).get("modal") or {}
+        check("Case 4 clicked 'المهمة التالية'", nxt.get("clicked") is True, nxt)
+        check("Case 4 next task @eterna_dj modal opened with start button", nxt_modal.get("handle") == "eterna_dj" and nxt_modal.get("has_start") is True, nxt_modal)
+        check("Case 4 completed fast (<10s)", elapsed4 < 10, elapsed4)
     finally:
         context.close()
         pw.stop()

@@ -73,7 +73,7 @@
     if (!txt) return '';
     if (/تم الدفع|مهمة مكتملة|مدفوعة|task completed/i.test(txt)) return 'paid';
     if (/تم الرفض|مرفوض|rejected/i.test(txt)) return 'rejected';
-    if (/تم الإرسال للمراجعة|تم ارسال للمراجعة/i.test(txt)) return 'submitted_review';
+    if (/تم الإرسال للمراجعة|تم ارسال للمراجعة|تستغرق المراجعة عادة|تُضاف المكافأة إلى رصيدك بعد القبول|تضاف المكافاة الي رصيدك/i.test(txt)) return 'submitted_review';
     if (/قيد المراجعة|under review/i.test(txt)) return 'review';
     if (/كل الأماكن محجوزة|حُجز آخر مكان|لا توجد أماكن|مهمة أخرى قيد التنفيذ/i.test(txt)) return 'refused';
     if (/جار[يٍ]?\s*التحقق\s*من\s*متابعاتك|نتحقق\s*من\s*المتابعات/i.test(txt)) return 'hold';
@@ -88,6 +88,7 @@
     const href = (el.getAttribute('href') || '').toLowerCase();
     if (dgo === 'apicheck' || act === 'confirm' || /^(التحقق(?:\s+من\s+\S+)*|تحقق(?:\s+من\s+\S+)*|verify(?:\s+my)?(?:\s+\w+)*)$/i.test(txt)) return 'verify';
     if (dgo === 'next' || /المهمة التالية|المهمة التالي|next task/i.test(txt)) return 'next';
+    if (dgo === 'continue' || dgo === 'resume' || /^(مواصلة|استكمال|متابعة المهمة|استمرار|continue|resume)(\s|$)/i.test(txt)) return 'continue';
     if (act === 'start' || /^(بدء|ابدأ|إبدأ|start)(\s|$)/i.test(txt)) return 'start';
     if (dgo === 'cancel' || /إلغاء المهمة|الغاء المهمة/i.test(txt)) return 'cancel';
     if (dgo === 'report' || /الرابط لا يعمل|رابط لا يعمل/i.test(txt)) return 'report';
@@ -158,10 +159,11 @@
     });
   }
 
-  // Global verify & next buttons (whether in modal or directly on page)
+  // Global verify, next, and continue ('مواصلة') buttons across screen
   const verify_buttons = [];
   const next_buttons = [];
-  Array.from(document.querySelectorAll('[data-go="apicheck"], [data-go="next"], button, [role="button"]')).filter(vis).forEach((b) => {
+  const continue_buttons = [];
+  Array.from(document.querySelectorAll('[data-go="apicheck"], [data-go="next"], [data-go="continue"], [data-go="resume"], button, [role="button"], a')).filter(vis).forEach((b) => {
     if (isDisabled(b)) return;
     const kind = classifyButton(b);
     const txt = squash(b.innerText || b.getAttribute('aria-label') || '');
@@ -169,8 +171,15 @@
       verify_buttons.push({ hit: tagHit(b, 'vfy'), text: txt.slice(0, 80), in_modal: !!(bestPanel && bestPanel.contains(b)) });
     } else if (kind === 'next') {
       next_buttons.push({ hit: tagHit(b, 'nxt'), text: txt.slice(0, 80), in_modal: !!(bestPanel && bestPanel.contains(b)) });
+    } else if (kind === 'continue') {
+      const box = b.closest('div, section, header, aside') || b.parentElement;
+      const ctxTxt = squash(box ? box.innerText : '').slice(0, 180);
+      continue_buttons.push({ hit: tagHit(b, 'cnt'), text: txt.slice(0, 60), context: ctxTxt });
     }
   });
+  if (modal.open && modal.verdict === 'review' && modal.has_next) {
+    modal.verdict = 'submitted_review';
+  }
 
   // Visible filter tabs (such as on /my-tasks: الكل / قيد التنفيذ / قيد المراجعة / تم الرفض / تم الدفع)
   const tabs = [];
@@ -308,6 +317,7 @@
     modal,
     verify_buttons,
     next_buttons,
+    continue_buttons,
     tabs,
     target_hits,
     active_hits,
