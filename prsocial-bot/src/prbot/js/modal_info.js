@@ -120,10 +120,14 @@
     const txt = squash(a.innerText || '').slice(0, 140);
     out.links.push({href: href, text: txt});
   });
-  Array.from(root.querySelectorAll('a')).forEach(a => {
-    const href = a.getAttribute('href') || '';
-    if (/instagram\.com/i.test(href) && !out.links.some(l => l.href === href)) {
-      out.links.push({href: href, text: squash(a.innerText || '')});
+  Array.from(root.querySelectorAll('a, button, [role="button"], span, div')).forEach(el => {
+    const href = el.getAttribute('href') || el.getAttribute('data-href') || '';
+    const text = squash(el.innerText || '');
+    const html = el.innerHTML || '';
+    const m = html.match(/https?:\/\/[^\s"'<>]+/i) || text.match(/https?:\/\/[^\s"'<>]+/i);
+    const targetUrl = m ? m[0] : (href && /^https?:\/\//i.test(href) ? href : '');
+    if (targetUrl && /instagram\.com/i.test(targetUrl) && !out.links.some(l => l.href === targetUrl)) {
+      out.links.push({href: targetUrl, text: text});
     }
   });
 
