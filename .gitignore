@@ -17,3 +17,4 @@ prsocial-bot/venv/
 *.sqlite3
 .aistudio/
 public/assets/aistudio/Screenshot*
+public/assets/aistudio/IMG-*

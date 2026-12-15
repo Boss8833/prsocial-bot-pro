@@ -19,6 +19,7 @@ const STATE_LABELS: Record<string, { label: string; tone: string }> = {
   finishing: { label: "إكمال مهمة معلّقة", tone: "text-amber-700" },
   waiting_instagram: { label: "بانتظار جلسة إنستجرام", tone: "text-amber-700" },
   waiting_limit: { label: "بانتظار رفع حد الساعة", tone: "text-amber-700" },
+  waiting_follow_review: { label: "بانتظار مراجعة المتابعات", tone: "text-amber-700" },
   waiting_platform: { label: "بانتظار توفر مهام", tone: "text-slate-700" },
   cooling_down: { label: "تهدئة بعد أخطاء متتالية", tone: "text-amber-700" },
   restricted: { label: "الحساب مقيّد", tone: "text-red-700" },

@@ -559,6 +559,50 @@ class PRSocial:
         except Exception:  # noqa: BLE001
             return False
 
+    def has_start_button(self, card_id: str = "") -> bool:
+        """Non-blocking check whether a visible 'بدء / start' button is shown."""
+        for btn in self._task_buttons(card_id):
+            try:
+                if not btn.is_visible():
+                    continue
+                label = (btn.inner_text() or "").strip()
+            except Exception:  # noqa: BLE001
+                continue
+            if re.search(r"(بدء|ابدأ|إبدأ|start)", label, re.I) and (PRICE_RE.search(label) or len(label) < 24):
+                return True
+        return False
+
+    def follow_review_hold(self) -> str:
+        """Detect temporary platform hold while reviewing recently sent follows.
+
+        Example notice on pr.social:
+        'جارِ التحقق من متابعاتك — يُرجى الانتظار بضع دقائق: نتحقق من المتابعات التي أرسلتها...'
+        """
+        raw = ""
+        try:
+            info = self.modal_info()
+            raw = str(info.get("text") or "")
+        except Exception:  # noqa: BLE001
+            raw = ""
+        if not raw:
+            try:
+                raw = self.page.inner_text("body") or ""
+            except Exception:  # noqa: BLE001
+                return ""
+        clean = re.sub(r"[\u064b-\u065f\u0670\u0640\u200e\u200f\u2066-\u2069]", "", raw)
+        clean = re.sub(r"[أإآ]", "ا", clean)
+        clean = normalize_space(clean)
+        for pattern in (
+            r"(جار[يٍ]?\s*التحقق\s*من\s*متابعاتك[^.]{0,160})",
+            r"(نتحقق\s*من\s*المتابعات\s*التي\s*ارسلتها[^.]{0,120})",
+            r"(يرجى\s*الانتظار\s*بضع\s*دقائق[^.\n]{0,140}المتابعات[^.\n]{0,80})",
+            r"(verifying\s*your\s*follows[^.]{0,140})",
+        ):
+            m = re.search(pattern, clean, re.I)
+            if m:
+                return m.group(1).strip()
+        return ""
+
     def refusal_message(self) -> str:
         """The reason the platform gives when it refuses to start a task."""
         try:

@@ -434,6 +434,13 @@ class Engine:
                 except Exception:  # noqa: BLE001
                     pass
                 return "skipped"
+            if not self.prs.has_start_button(card.get("id", "")) and not self.prs.has_confirm_button():
+                hold = self.prs.follow_review_hold()
+                if hold:
+                    log.warning("pr.social: follow verification hold (%s) - pausing to let review finish", hold)
+                    self.prs.close_modal()
+                    return "follow_review_wait"
+
             # the platform can refuse a task - "كل الأماكن محجوزة" - and
             # then it offers the next one.  The bot presses "المهمة التالية"
             # right away and keeps working instead of losing the slot.
@@ -471,6 +478,13 @@ class Engine:
                     time.sleep(3)
                 if task_started:
                     break
+
+                hold = self.prs.follow_review_hold()
+                if hold:
+                    log.warning("pr.social: follow verification hold (%s) - pausing to let review finish", hold)
+                    self._refused = False
+                    self.prs.close_modal()
+                    return "follow_review_wait"
 
                 reason = self.prs.refusal_message() or "the task did not start"
                 log.warning("task %s was refused: %s", picked, reason)
@@ -1017,6 +1031,64 @@ class Engine:
                 )
             except Exception:  # noqa: BLE001
                 pass
+            if status == "follow_review_wait":
+                errors = 0
+                wait_sec = max(60, int(self.runner.get("follow_review_wait_sec", 300) or 300))
+                wait_started = time.time()
+                try:
+                    before_review = len(self.prs.review_tasks())
+                except Exception:  # noqa: BLE001
+                    before_review = 0
+
+                def _follow_review_cleared() -> bool:
+                    if time.time() - wait_started < 40:
+                        return False
+                    try:
+                        self.reconcile_reviews()
+                        if before_review > 0 and len(self.prs.review_tasks()) < before_review:
+                            log.info("engine: pending review count dropped, checking if tasks unlocked")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        if not self._open_tasks_safe():
+                            return False
+                        probe = self.prs.pick_card(
+                            self.prs.list_cards(), min_reward, self.runner.get("networks"),
+                            self.done_targets | self.busy_handles,
+                        )
+                        if not probe:
+                            return False
+                        if not self.prs.open_card(probe):
+                            return False
+                        self.prs.page.wait_for_timeout(800)
+                        probe_handle = (probe.get("handles") or [""])[0].lstrip("@")
+                        if not self.prs.card_open(probe_handle):
+                            self.prs.close_modal()
+                            return False
+                        unlocked = (
+                            self.prs.has_start_button(probe.get("id", ""))
+                            or not self.prs.follow_review_hold()
+                        )
+                        self.prs.close_modal()
+                        return unlocked
+                    except Exception:  # noqa: BLE001
+                        try:
+                            self.prs.close_modal()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return False
+
+                log.info("engine: waiting up to %ds for pr.social to finish checking sent follows", wait_sec)
+                self._wait_until(
+                    wait_sec,
+                    check=_follow_review_cleared,
+                    state="waiting_follow_review",
+                    reason="جارِ التحقق من المتابعات المرسلة — ينتظر البوت حتى تكتمل المراجعة",
+                    step=45,
+                )
+                log.info("engine: follow review check finished, resuming tasks")
+                continue
+
             if status in ("done", "completed", "reviewing", "error", "failed", "skipped"):
                 handles = [str(h).lower().lstrip("@") for h in (card.get("handles") or [])]
                 self.done_targets.update(handles)
@@ -1062,7 +1134,7 @@ class Engine:
         # a window that ends while the bot is still blocked keeps the reason,
         # so the report says why nothing happened instead of "finished"
         if self.state in ("waiting_instagram", "waiting_platform", "waiting_reviews",
-                          "waiting_limit", "idle"):
+                          "waiting_follow_review", "waiting_limit", "idle"):
             self.write_status(self.state, self.reason or self.stop_reason or "the window ended")
         else:
             self.write_status("finished", self.stop_reason or "the window ended")
