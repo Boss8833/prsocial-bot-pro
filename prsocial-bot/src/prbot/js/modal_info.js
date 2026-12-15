@@ -120,6 +120,12 @@
     const txt = squash(a.innerText || '').slice(0, 140);
     out.links.push({href: href, text: txt});
   });
+  Array.from(root.querySelectorAll('a')).forEach(a => {
+    const href = a.getAttribute('href') || '';
+    if (/instagram\.com/i.test(href) && !out.links.some(l => l.href === href)) {
+      out.links.push({href: href, text: squash(a.innerText || '')});
+    }
+  });
 
   // the steps of the task (follow / like / confirm)
   out.steps = Array.from(root.querySelectorAll('.stp, .step, [class*="stp"]')).map(s => ({
