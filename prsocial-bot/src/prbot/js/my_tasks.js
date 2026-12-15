@@ -20,8 +20,15 @@
   };
 
   const rows = [];
-  // 1) the history of the cabinet: every row is a button.trow
-  Array.from(document.querySelectorAll('button.trow, .trow')).forEach((r) => {
+  // 1) the history of the cabinet: prefer button.trow, falling back to generic cards/rows if markup varies
+  let rowNodes = Array.from(document.querySelectorAll('button.trow, .trow'));
+  if (!rowNodes.length) {
+    rowNodes = Array.from(document.querySelectorAll('.hist > *, [data-row], [data-id]')).filter((el) => {
+      const txt = squash(el.innerText || '');
+      return txt.length > 6 && txt.length < 500 && !el.closest('div.tk, .ov-box, [role="dialog"]');
+    });
+  }
+  rowNodes.forEach((r) => {
     const typeEl = r.querySelector('.tr-m b') || r.querySelector('b');
     const handleEl = r.querySelector('bdi');
     const chipEl = r.querySelector('.chip');
@@ -31,6 +38,10 @@
     let handle = squash(handleEl ? handleEl.innerText : '').replace(/^@/, '');
     let follow_url = '';
     let post_url = '';
+    if (!handle) {
+      const hm = squash(r.innerText || '').match(/@([A-Za-z0-9._]{2,40})/);
+      if (hm) handle = hm[1];
+    }
     if (!handle && linkEl) {
       const href = linkEl.getAttribute('href') || '';
       if (isPost(href)) {
@@ -48,9 +59,9 @@
       type: squash(typeEl ? typeEl.innerText : ''),
       handle: handle,
       status: status,
-      status_key: keyOf(status),
-      reward: num(amountEl ? amountEl.innerText : ''),
-      row_id: r.getAttribute('data-row') || '',
+      status_key: keyOf(status || r.innerText || ''),
+      reward: num(amountEl ? amountEl.innerText : (r.innerText || '')),
+      row_id: r.getAttribute('data-row') || r.getAttribute('data-id') || '',
       source: 'row',
       text: squash(r.innerText).slice(0, 300),
       follow_url: follow_url,
@@ -76,9 +87,19 @@
     const followLink = links.find((l) => isProfile(l.href) && !isPost(l.href));
     const postLink = links.find((l) => isPost(l.href));
     const status = squash(chip ? chip.innerText : '');
+    let pHandle = squash(handleEl ? handleEl.innerText : '').replace(/^@/, '');
+    if (!pHandle) {
+      const ownMatch = squash(c.innerText || '').match(/الحساب\s+@([A-Za-z0-9._]{2,40})/);
+      const worker = ownMatch ? ownMatch[1].toLowerCase() : '';
+      const hre = /@([A-Za-z0-9._]{2,40})/g;
+      let m;
+      while ((m = hre.exec(squash(c.innerText || ''))) !== null) {
+        if (m[1].toLowerCase() !== worker) { pHandle = m[1]; break; }
+      }
+    }
     panels.push({
       type: squash(titleEl ? titleEl.innerText : ''),
-      handle: squash(handleEl ? handleEl.innerText : '').replace(/^@/, ''),
+      handle: pHandle,
       status: status,
       status_key: keyOf(status),
       reward: num(rewardEl ? rewardEl.innerText : ''),
@@ -102,7 +123,7 @@
 
   // the panel belongs to the row of the same account: it carries the links
   panels.forEach((p) => {
-    const match = rows.find((r) => r.handle && p.handle && r.handle === p.handle);
+    const match = rows.find((r) => r.handle && p.handle && r.handle.toLowerCase() === p.handle.toLowerCase());
     if (!match) {
       rows.push(p);
       return;

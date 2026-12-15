@@ -8,6 +8,7 @@ import re
 import time
 from typing import Any, Optional
 
+from . import brain
 from .auth import login_instagram
 from .instagram import follow, like_post
 from .ledger import Ledger
@@ -252,7 +253,8 @@ class Engine:
                 ok = follow(tab, follow_url, self.ig_base, timeout_sec=timeout)
                 if not ok:
                     log.warning("follow step did not confirm for %s", follow_url)
-                time.sleep(1.5)
+                if wants_like:
+                    time.sleep(1.2)
             if wants_like and post_url:
                 log.info("instagram: like step for %s", post_url)
                 ok = like_post(tab, post_url, timeout_sec=timeout) and ok
@@ -329,23 +331,28 @@ class Engine:
                     pass
 
     # ------------------------------------------------------------------ waiting
-    def _modal_verdict(self) -> str:
-        """Read the verdict straight from the open task panel, if any."""
+    def _modal_verdict(self, target: str = "") -> str:
+        """Read the verdict straight from the visible task modal or inline div.tk panel."""
         try:
-            if not self.prs._modal_open():
-                return ""
-            info = self.prs.modal_info()
+            screen = self.prs.perceive(target)
         except Exception:  # noqa: BLE001
             return ""
-        text = info.get("text", "") or ""
-        if info.get("status") == "done" or "تم الدفع" in text:
-            return "done"
-        if "تم الرفض" in text or "مرفوض" in text:
-            return "rejected"
-        if "تم الإرسال للمراجعة" in text or "تم ارسال للمراجعة" in text:
-            return "submitted_review"
-        if "قيد المراجعة" in text:
-            return "review"
+        modal = screen.get("modal") or {}
+        if modal.get("open") and brain.modal_matches(modal, target):
+            v = str(modal.get("verdict") or "")
+            if v == "paid":
+                return "done"
+            if v in ("rejected", "submitted_review", "review"):
+                return v
+            text = modal.get("text", "") or ""
+            if "تم الدفع" in text:
+                return "done"
+            if "تم الرفض" in text or "مرفوض" in text:
+                return "rejected"
+            if "تم الإرسال للمراجعة" in text or "تم ارسال للمراجعة" in text:
+                return "submitted_review"
+            if "قيد المراجعة" in text:
+                return "review"
         return ""
 
     def wait_outcome(self, target: str, timeout_sec: int) -> str:
@@ -356,8 +363,12 @@ class Engine:
         grace = min(4, max(0, int(self.runner.get("review_grace_sec", 2))))
         seen = ""
         reviewed_at = 0.0
+        missing_state_hits = 0
         while time.time() < deadline:
-            verdict = self._modal_verdict()
+            screen = self.prs.perceive(target)
+            modal = screen.get("modal") or {}
+            panel_open = bool(modal.get("open") and brain.modal_matches(modal, target))
+            verdict = self._modal_verdict(target) if panel_open else ""
             if verdict in ("done", "rejected"):
                 log.info("pr.social: verdict from the task panel: %s", verdict)
                 return verdict
@@ -369,9 +380,20 @@ class Engine:
                     reviewed_at = time.time()
                     log.info("pr.social: task %s submitted for review (modal)", target)
                 if time.time() - reviewed_at >= grace:
+                    try:
+                        state = self.prs.task_state(target)
+                    except Exception:  # noqa: BLE001
+                        state = {}
+                    key = str(state.get("status_key") or "")
+                    if key == "paid":
+                        log.info("pr.social: task %s is now %s", target, state.get("status") or key)
+                        return "done"
+                    if key == "rejected":
+                        log.info("pr.social: task %s is now %s", target, state.get("status") or key)
+                        return "rejected"
                     log.info("pr.social: task %s stays under review, moving on", target)
                     return "reviewing"
-            if time.time() - started >= max(3, grace) or not self.prs._modal_open():
+            if time.time() - started >= max(3, grace) or not panel_open:
                 try:
                     state = self.prs.task_state(target)
                 except Exception as exc:  # noqa: BLE001
@@ -391,6 +413,13 @@ class Engine:
                         log.info("pr.social: task %s is under review, moving on to next task", target)
                     if time.time() - reviewed_at >= grace:
                         return "reviewing"
+                if not key:
+                    missing_state_hits += 1
+                    if missing_state_hits >= 3 and not panel_open:
+                        log.warning("pr.social: task %s disappeared from panel and my-tasks, stopping wait", target)
+                        break
+                else:
+                    missing_state_hits = 0
             time.sleep(poll)
         if reviewed_at:
             log.info("pr.social: task %s is still under review", target)
@@ -483,7 +512,7 @@ class Engine:
                         break
                     if self.prs.refusal_message() or self.prs.follow_review_hold():
                         break
-                    time.sleep(2)
+                    time.sleep(0.8)
                 if task_started:
                     break
 
@@ -573,18 +602,15 @@ class Engine:
                 steps.get("type", ""), follow_url, post_url, steps.get("text", "")
             )
 
-            # In single-tab mode self.prs.page navigated to Instagram; bring it
-            # back to pr.social (/my-tasks -> select_task) before cancelling or verifying.
-            if not self._on_prsocial_task_ui():
-                try:
-                    self.prs.open_my_tasks()
-                    self.prs.select_task(target)
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("returning to pr.social failed: %s", exc)
-
             if not action_ok:
                 log.warning("task %s: Instagram action not confirmed - NOT pressing verify, cancelling task", target)
                 self._ig_ready = False
+                if not self._on_prsocial_task_ui():
+                    try:
+                        self.prs.open_my_tasks()
+                        self.prs.select_task(target)
+                    except Exception:  # noqa: BLE001
+                        pass
                 try:
                     self.prs.page.bring_to_front()
                     self.prs.cancel_task()
@@ -602,16 +628,40 @@ class Engine:
                     pass
                 return "failed"
 
-            if not self.prs.has_confirm_button():
-                try:
-                    self.prs.open_my_tasks()
-                    self.prs.select_task(target)
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("selecting task for confirm failed: %s", exc)
-            self.prs.confirm_task(card_id=card.get("id", ""), handle=target)
+            confirm_res = self.prs.return_and_confirm(
+                target=target, card_id=card.get("id", ""), check_tasks_first=True
+            )
+            c_status = confirm_res.get("status", "not_found")
+            c_verdict = confirm_res.get("verdict", "")
+            if c_status == "already_verdict":
+                status = {
+                    "paid": "done",
+                    "rejected": "rejected",
+                    "submitted_review": "reviewing",
+                    "review": "reviewing",
+                }.get(c_verdict, "reviewing")
+                log.info("task %s: platform already shows %s", target, c_verdict or status)
+            elif c_status != "confirmed":
+                summary = (confirm_res.get("state") or {}).get("summary", "")
+                log.warning("task %s: verify button not found (%s)", target, summary)
+                self.ledger.record(
+                    "failed", network="instagram", action="follow+like", target=target,
+                    reward=0.0, detail=("verify button not found: " + summary)[:300],
+                    duration_sec=time.time() - started,
+                )
+                self.prs.close_modal()
+                return "failed"
+            elif c_verdict == "submitted_review":
+                log.info("pr.social: task %s submitted for review (قيد المراجعة), moving straight to next task", target)
+                status = "reviewing"
+            elif c_verdict == "paid":
+                status = "done"
+            elif c_verdict == "rejected":
+                status = "rejected"
+            else:
+                self.prs.page.bring_to_front()
+                status = self.wait_outcome(target, int(self.runner.get("verify_timeout_sec", 240)))
 
-            self.prs.page.bring_to_front()
-            status = self.wait_outcome(target, int(self.runner.get("verify_timeout_sec", 240)))
             if status == "done":
                 self.ledger.record(
                     "completed", network="instagram", action="follow+like", target=target,
@@ -782,17 +832,67 @@ class Engine:
                     self.prs.confirm_task(handle=target)
                 else:
                     action_ok = self._instagram_action(task.get("type", ""), follow_url, post_url, text)
-                    if not self._on_prsocial_task_ui() or not self.prs.has_confirm_button():
-                        try:
-                            self.prs.open_my_tasks()
-                            self.prs.select_task(target)
-                        except Exception:  # noqa: BLE001
-                            pass
                     if not action_ok:
+                        if not self._on_prsocial_task_ui():
+                            try:
+                                self.prs.open_my_tasks()
+                                self.prs.select_task(target)
+                            except Exception:  # noqa: BLE001
+                                pass
                         log.warning("resume: %s Instagram action not confirmed - NOT pressing verify", target)
                         self._ig_ready = False
                         return handled
-                    self.prs.confirm_task(handle=target)
+                    confirm_res = self.prs.return_and_confirm(target=target, check_tasks_first=True)
+                    if confirm_res.get("status") == "not_found":
+                        self.ledger.record(
+                            "failed", network="instagram", action="resumed", target=target,
+                            reward=0.0, detail="resume verify button not found",
+                        )
+                        handled += 1
+                        continue
+                    c_verdict = confirm_res.get("verdict", "")
+                    if confirm_res.get("status") == "already_verdict" or c_verdict in ("submitted_review", "paid", "rejected"):
+                        status = {
+                            "paid": "done",
+                            "rejected": "rejected",
+                            "submitted_review": "reviewing",
+                            "review": "reviewing",
+                        }.get(c_verdict, "reviewing")
+                    else:
+                        verify_timeout = int(self.runner.get("verify_timeout_sec", 240))
+                        status = self.wait_outcome(target, verify_timeout)
+                    verify_timeout = int(self.runner.get("verify_timeout_sec", 240))
+                    if status == "done":
+                        self.ledger.record(
+                            "completed", network="instagram", action="resumed", target=target,
+                            reward=reward, detail="resumed task %s" % (task.get("status") or ""),
+                        )
+                        self.done_targets.add(target.lower())
+                        handled += 1
+                        continue
+                    if status == "reviewing":
+                        self.ledger.record(
+                            "reviewing", network="instagram", action="resumed", target=target,
+                            reward=reward, detail="resumed and queued for review",
+                        )
+                        handled += 1
+                        continue
+                    self.ledger.record(
+                        "failed", network="instagram", action="resumed", target=target,
+                        reward=0.0, detail="resume verification %s" % status,
+                    )
+                    tries = len([
+                        r for r in self.ledger.rows_by_status("failed")
+                        if str(r.get("target") or "").lower() == target.lower()
+                    ])
+                    if tries >= int(self.runner.get("max_stuck_tries", 3)):
+                        log.warning("resume: %s is stuck (%d tries), cancelling it", target, tries)
+                        try:
+                            self.prs.cancel_task()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    handled += 1
+                    continue
             verify_timeout = int(self.runner.get("verify_timeout_sec", 240))
             status = self.wait_outcome(target, verify_timeout)
             if status == "done":

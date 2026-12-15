@@ -1,0 +1,253 @@
+"""Screen Perception & Decision Brain for pr.social.
+
+Reads the live page DOM (modals, alerts, buttons, tabs, loading states, and
+matching task cards) so every navigation and click decision is grounded in what
+is actually visible on the screen instead of blind CSS assumptions or reload loops.
+"""
+from __future__ import annotations
+
+import os
+import re
+import time
+from typing import Any
+
+from .locators import click_once, click_safe
+from .util import get_logger
+
+log = get_logger("brain")
+
+_JS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "js", "perceive.js")
+with open(_JS_PATH, "r", encoding="utf-8") as _fh:
+    JS_PERCEIVE = _fh.read()
+
+
+def perceive(page, target: str = "") -> dict[str, Any]:
+    """Inspect the live page and return a structured view of what is on screen."""
+    clean_target = (target or "").strip().lstrip("@")
+    try:
+        state = page.evaluate(JS_PERCEIVE, clean_target) or {}
+    except Exception as exc:  # noqa: BLE001
+        log.debug("perceive failed: %s", exc)
+        return {
+            "url": getattr(page, "url", "") or "",
+            "path": "",
+            "loading": False,
+            "modal": {"open": False, "buttons": [], "verdict": "", "handle": ""},
+            "verify_buttons": [],
+            "next_buttons": [],
+            "tabs": [],
+            "target_hits": [],
+            "active_hits": [],
+            "alerts": [],
+            "visible_actions": [],
+            "summary": "perceive_error: %s" % exc,
+        }
+    state["summary"] = summarize(state, clean_target)
+    return state
+
+
+def summarize(state: dict[str, Any], target: str = "") -> str:
+    """Compact one-line description of the current screen for logs."""
+    path = state.get("path") or state.get("url") or "?"
+    modal = state.get("modal") or {}
+    if modal.get("open"):
+        m_desc = "modal(%s:%s)" % (
+            modal.get("handle") or "?",
+            modal.get("verdict") or ("verify" if modal.get("has_verify") else "open"),
+        )
+    else:
+        m_desc = "modal=none"
+    parts = [
+        "path=%s" % path,
+        m_desc,
+        "vfy=%d" % len(state.get("verify_buttons") or []),
+        "tgt_hits=%d" % len(state.get("target_hits") or []),
+        "act_hits=%d" % len(state.get("active_hits") or []),
+    ]
+    if state.get("loading"):
+        parts.append("loading=1")
+    alerts = state.get("alerts") or []
+    if alerts:
+        parts.append("alerts=%s" % ",".join(alerts))
+    return " ".join(parts)
+
+
+def wait_settled(page, target: str = "", timeout_sec: float = 8.0, require_content: bool = False) -> dict[str, Any]:
+    """Wait until loading spinners clear (and optionally rows/panel appear)."""
+    deadline = time.time() + max(1.0, float(timeout_sec))
+    last = perceive(page, target)
+    while time.time() < deadline:
+        loading = bool(last.get("loading"))
+        has_content = bool(
+            (last.get("modal") or {}).get("open")
+            or last.get("verify_buttons")
+            or last.get("target_hits")
+            or last.get("active_hits")
+            or not require_content
+        )
+        if not loading and has_content:
+            return last
+        page.wait_for_timeout(650)
+        last = perceive(page, target)
+    return last
+
+
+def click_hit(page, hit_id: str, once: bool = False, timeout_ms: int = 6000) -> bool:
+    """Click the exact visible element tagged with data-prbot-hit=<hit_id>."""
+    if not hit_id:
+        return False
+    try:
+        loc = page.locator("[data-prbot-hit='%s']" % hit_id).first
+        if not loc.count():
+            return False
+        return click_once(loc, timeout_ms=timeout_ms) if once else click_safe(loc, timeout_ms=timeout_ms)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("click_hit(%s) failed: %s", hit_id, exc)
+        return False
+
+
+def modal_matches(modal: dict[str, Any], target: str) -> bool:
+    """True when an open modal belongs to target (or specifies no conflicting handle)."""
+    if not modal or not modal.get("open"):
+        return False
+    wanted = (target or "").lower().lstrip("@").strip()
+    mhandle = (modal.get("handle") or "").lower().lstrip("@").strip()
+    if not wanted or not mhandle:
+        return True
+    return mhandle == wanted
+
+
+def find_verify_for_target(state: dict[str, Any], target: str) -> str:
+    """Return the hit_id of a visible Verify button belonging to target, else ''."""
+    modal = state.get("modal") or {}
+    wanted = (target or "").lower().lstrip("@").strip()
+    mhandle = (modal.get("handle") or "").lower().lstrip("@").strip()
+    verify_btns = state.get("verify_buttons") or []
+    if not verify_btns:
+        return ""
+    if modal.get("open"):
+        if wanted and mhandle and mhandle != wanted:
+            return ""
+        for b in verify_btns:
+            if b.get("in_modal"):
+                return b.get("hit") or ""
+    if not mhandle or not wanted or mhandle == wanted:
+        return verify_btns[0].get("hit") or ""
+    return ""
+
+
+def _pick_tab(tabs: list[dict[str, Any]], want_st: str, label_re: str) -> dict[str, Any] | None:
+    for tab in tabs or []:
+        if want_st and (tab.get("data_st") or "").lower() == want_st.lower():
+            return tab
+    rx = re.compile(label_re, re.I)
+    for tab in tabs or []:
+        if rx.search(tab.get("text") or ""):
+            return tab
+    return None
+
+
+def try_verify_on_current_screen(page, target: str) -> dict[str, Any]:
+    """Inspect current screen; click Verify if visible for target or click matching card first.
+
+    Returns dict with keys:
+      status: 'confirmed' | 'already_verdict' | 'not_here'
+      verdict: '' | 'paid' | 'rejected' | 'submitted_review' | 'review'
+      state: latest ScreenState
+    """
+    clean_target = (target or "").strip().lstrip("@")
+    state = wait_settled(page, clean_target, timeout_sec=5.0, require_content=False)
+    log.info("brain: %s", state.get("summary"))
+
+    # 1) Verify button ALREADY visible for our target?
+    hit = find_verify_for_target(state, clean_target)
+    if hit:
+        if click_hit(page, hit, once=True):
+            log.info("brain: clicked 'verify my follow' on %s", state.get("path") or state.get("url"))
+            page.wait_for_timeout(2000)
+            after = perceive(page, clean_target)
+            return {"status": "confirmed", "verdict": (after.get("modal") or {}).get("verdict", ""), "state": after}
+
+    # 2) Modal ALREADY shows final/review verdict for our target?
+    modal = state.get("modal") or {}
+    if modal_matches(modal, clean_target) and modal.get("verdict") in ("submitted_review", "review", "paid", "rejected"):
+        return {"status": "already_verdict", "verdict": modal.get("verdict", ""), "state": state}
+
+    # 3) Matching target row/card visible on current screen (not in modal)? Click it!
+    for tgt in (state.get("target_hits") or [])[:2]:
+        log.info("brain: clicking matching card/row for @%s (%s)", clean_target, tgt.get("text", "")[:70])
+        if not click_hit(page, tgt.get("hit", "")):
+            continue
+        page.wait_for_timeout(1400)
+        after = wait_settled(page, clean_target, timeout_sec=3.5, require_content=False)
+        log.info("brain: after card click -> %s", after.get("summary"))
+        hit2 = find_verify_for_target(after, clean_target)
+        if hit2:
+            if click_hit(page, hit2, once=True):
+                log.info("brain: clicked 'verify my follow' after opening @%s", clean_target)
+                page.wait_for_timeout(2000)
+                final_s = perceive(page, clean_target)
+                return {"status": "confirmed", "verdict": (final_s.get("modal") or {}).get("verdict", ""), "state": final_s}
+        amodal = after.get("modal") or {}
+        if modal_matches(amodal, clean_target) and amodal.get("verdict") in ("submitted_review", "review", "paid", "rejected"):
+            return {"status": "already_verdict", "verdict": amodal.get("verdict", ""), "state": after}
+
+    return {"status": "not_here", "verdict": "", "state": state}
+
+
+def inspect_my_tasks_and_confirm(page, target: str) -> dict[str, Any]:
+    """Smartly find target task across tabs on /my-tasks and confirm or read its verdict."""
+    clean_target = (target or "").strip().lstrip("@")
+    res = try_verify_on_current_screen(page, clean_target)
+    if res["status"] != "not_here":
+        return res
+
+    state = res["state"]
+    tabs = state.get("tabs") or []
+
+    # Try 'قيد التنفيذ' (in_progress) tab if target wasn't visible yet
+    in_prog_tab = _pick_tab(tabs, "in_progress", r"قيد التنفيذ|in\s*progress")
+    if in_prog_tab is not None and not in_prog_tab.get("active"):
+        cnt = in_prog_tab.get("count")
+        if cnt is None or cnt > 0:
+            log.info("brain: switching to 'قيد التنفيذ' tab (%s)", in_prog_tab.get("text"))
+            if click_hit(page, in_prog_tab.get("hit", "")):
+                page.wait_for_timeout(1200)
+                res2 = try_verify_on_current_screen(page, clean_target)
+                if res2["status"] != "not_here":
+                    return res2
+                state = res2["state"]
+
+    # If target handle wasn't matched by text on /my-tasks, look for any visible 'قيد التنفيذ' card/row
+    for act in (state.get("active_hits") or [])[:2]:
+        log.info("brain: inspecting active 'قيد التنفيذ' row (%s)", act.get("text", "")[:70])
+        if not click_hit(page, act.get("hit", "")):
+            continue
+        page.wait_for_timeout(1400)
+        after = wait_settled(page, clean_target, timeout_sec=3.0, require_content=False)
+        hit = find_verify_for_target(after, clean_target)
+        if hit and click_hit(page, hit, once=True):
+            log.info("brain: clicked 'verify my follow' from active row")
+            page.wait_for_timeout(2000)
+            final_s = perceive(page, clean_target)
+            return {"status": "confirmed", "verdict": (final_s.get("modal") or {}).get("verdict", ""), "state": final_s}
+
+    # Check if the task already transitioned to review or paid tabs
+    for tab_spec in (("pending_review", r"قيد المراجعة|review"), ("approved", r"تم الدفع|paid")):
+        tab = _pick_tab(state.get("tabs") or [], tab_spec[0], tab_spec[1])
+        if tab is None:
+            continue
+        if tab.get("count") == 0:
+            continue
+        if not tab.get("active"):
+            if not click_hit(page, tab.get("hit", "")):
+                continue
+            page.wait_for_timeout(1000)
+        checked = wait_settled(page, clean_target, timeout_sec=3.0, require_content=False)
+        hits = checked.get("target_hits") or []
+        if hits:
+            verdict = hits[0].get("verdict") or ("review" if tab_spec[0] == "pending_review" else "paid")
+            log.info("brain: found @%s already in tab '%s' (verdict=%s)", clean_target, tab.get("text"), verdict)
+            return {"status": "already_verdict", "verdict": verdict, "state": checked}
+
+    return {"status": "not_here", "verdict": "", "state": state}

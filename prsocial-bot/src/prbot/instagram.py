@@ -126,19 +126,29 @@ def follow(page, url: str, base_url: str, timeout_sec: int = 45) -> bool:
             return False
         if _label_present(page, UNFOLLOW_LABELS) or _label_present(page, FOLLOW_LABELS):
             break
+        body_now = page_text(page)
+        if any(p in body_now.lower() for p in (
+            "page isn't available",
+            "sorry, this page isn't available",
+            "هذه الصفحة غير متوفرة",
+            "الصفحة غير متوفرة",
+            "عذرًا، هذه الصفحة غير متوفرة",
+        )):
+            log.warning("instagram: profile unavailable for %s", username)
+            return False
         _dismiss_popups(page)
-        page.wait_for_timeout(900)
+        page.wait_for_timeout(800)
 
     try:
         page.mouse.wheel(0, 260)
-        sleep_jitter(0.5, 1.0)
+        sleep_jitter(0.4, 0.8)
         page.mouse.wheel(0, -260)
     except Exception:  # noqa: BLE001
         pass
 
     if _label_present(page, UNFOLLOW_LABELS):
         log.info("instagram: already following %s", username)
-        sleep_jitter(1.2, 2.0)
+        sleep_jitter(0.8, 1.3)
         return True
 
     if not _click_label(page, FOLLOW_LABELS, timeout_ms=8000):
@@ -158,36 +168,36 @@ def follow(page, url: str, base_url: str, timeout_sec: int = 45) -> bool:
         if not click_safe(btn):
             return False
 
-    # Wait until the button turns into "Following / أتابعه"; Instagram sometimes
+    # Wait until the button turns into "Following / أتابع / أتابعه"; Instagram sometimes
     # drops the first click while hydrating, so reload once before giving up.
     for attempt in range(2):
         deadline = time.time() + 14
         while time.time() < deadline:
             if _label_present(page, UNFOLLOW_LABELS):
                 log.info("instagram: follow confirmed for %s", username)
-                sleep_jitter(2.0, 3.2)
+                sleep_jitter(1.0, 1.8)
                 return True
-            page.wait_for_timeout(800)
+            page.wait_for_timeout(700)
         if attempt == 0:
             log.info("instagram: reloading %s to check the follow again", username)
             try:
                 page.reload(wait_until="domcontentloaded")
-                page.wait_for_timeout(3000)
+                page.wait_for_timeout(2500)
                 _dismiss_popups(page)
             except Exception as exc:  # noqa: BLE001
                 log.debug("reload failed: %s", exc)
                 break
             if _label_present(page, UNFOLLOW_LABELS):
                 log.info("instagram: follow confirmed for %s", username)
-                sleep_jitter(1.8, 3.0)
+                sleep_jitter(1.0, 1.6)
                 return True
             if not _click_label(page, FOLLOW_LABELS, timeout_ms=8000):
                 break
 
     body = page_text(page)
-    if any(w.lower() in body.lower() for w in ("أتابعه", "تتابعه", "Following", "Requested", "إلغاء المتابعة")):
+    if any(w.lower() in body.lower() for w in ("أتابعه", "أتابع", "تتابعه", "Following", "Requested", "إلغاء المتابعة")):
         log.info("instagram: follow confirmed for %s", username)
-        sleep_jitter(1.8, 3.0)
+        sleep_jitter(1.0, 1.6)
         return True
     log.warning("instagram: follow not confirmed for %s", username)
     return False

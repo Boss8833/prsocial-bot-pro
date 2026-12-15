@@ -7,6 +7,7 @@ import re
 import time
 from typing import Any, Optional
 
+from . import brain
 from .locators import Spec, click_once, click_safe, dump_dom, find_first, page_text
 from .util import get_logger, normalize_space, price_of, sleep_jitter
 
@@ -92,13 +93,22 @@ class PRSocial:
             else:
                 raise
 
+    def perceive(self, target: str = "") -> dict[str, Any]:
+        """Inspect what is currently visible on the pr.social screen."""
+        return brain.perceive(self.page, target=target)
+
+    def wait_until_settled(self, target: str = "", timeout_sec: float = 8.0, require_content: bool = False) -> dict[str, Any]:
+        """Wait until loading spinners / 'جار التحميل' clear on the current page."""
+        return brain.wait_settled(self.page, target=target, timeout_sec=timeout_sec, require_content=require_content)
+
     def open_tasks(self) -> bool:
         log.info("pr.social: opening tasks page")
         self._goto_retry(self.base + self.tasks_path)
-        self.page.wait_for_timeout(2000)
+        self.page.wait_for_timeout(1200)
         if "/login" in self.page.url:
             raise RuntimeError("pr.social session expired (redirected to /login)")
         self._select_network_filter()
+        self.wait_until_settled(timeout_sec=6.0, require_content=False)
         rounds = 1 if self.ctx.get("browser.low_memory", True) else 3
         self._scroll_tasks(rounds=rounds)
         try:
@@ -495,9 +505,10 @@ class PRSocial:
         """Open the cabinet page that lists every task of the account."""
         log.info("pr.social: opening my-tasks page")
         self._goto_retry(self.base + "/my-tasks")
-        self.page.wait_for_timeout(2500)
+        self.page.wait_for_timeout(1400)
         if "/login" in self.page.url:
             raise RuntimeError("pr.social session expired (redirected to /login)")
+        self.wait_until_settled(timeout_sec=6.0, require_content=True)
         return True
 
     def my_tasks(self) -> dict[str, Any]:
@@ -573,13 +584,18 @@ class PRSocial:
                     self.page.wait_for_timeout(1200)
                     self.my_tasks()
                     row = self.page.locator("[data-prbot-mytask='%s']" % wanted).first
-            if not row.count():
-                return False
-            if not click_safe(row):
-                return False
-            self.page.wait_for_timeout(1500)
-            log.info("pr.social: the card of %s is on the screen", wanted)
-            return True
+            if row.count() and click_safe(row):
+                self.page.wait_for_timeout(1400)
+                log.info("pr.social: the card of %s is on the screen", wanted)
+                return True
+            # Fall back to screen perception if markup uses non-.trow elements
+            state = self.perceive(wanted)
+            hits = state.get("target_hits") or []
+            if hits and brain.click_hit(self.page, hits[0].get("hit", "")):
+                self.page.wait_for_timeout(1400)
+                log.info("pr.social: the card of %s is on the screen (brain)", wanted)
+                return True
+            return False
         except Exception as exc:  # noqa: BLE001
             log.debug("could not select %s: %s", wanted, exc)
             return False
@@ -643,7 +659,57 @@ class PRSocial:
             return False
         return bool(re.search(r"(مهمة أخرى قيد التنفيذ|مهمة اخري قيد التنفيذ)", body))
 
-    def confirm_task(self, card_id: str = "", handle: str = "", wait_sec: int = 60) -> bool:
+    def return_and_confirm(
+        self, target: str, card_id: str = "", check_tasks_first: bool = True
+    ) -> dict[str, Any]:
+        """See the current state, find the active task on /tasks or /my-tasks, and click Verify.
+
+        Returns:
+          {'status': 'confirmed' | 'already_verdict' | 'not_found', 'verdict': str, 'state': dict}
+        """
+        clean_target = (target or "").strip().lstrip("@")
+        cur_url = (self.page.url or "").lower()
+
+        # 0) If already sitting on a pr.social page (e.g. multi-tab mode), inspect screen first
+        if self.base.lower() in cur_url and ("/tasks" in cur_url or "/my-tasks" in cur_url):
+            res0 = brain.try_verify_on_current_screen(self.page, clean_target)
+            if res0["status"] != "not_here":
+                return res0
+
+        # 1) Check /tasks (where the human stays in video 339_a3c6662f.mp4)
+        if check_tasks_first and "/tasks" not in cur_url:
+            log.info("brain: returning to pr.social/tasks to look for @%s", clean_target)
+            self._goto_retry(self.base + self.tasks_path)
+            self.page.wait_for_timeout(1200)
+            if "/login" in (self.page.url or ""):
+                raise RuntimeError("pr.social session expired (redirected to /login)")
+            res_tasks = brain.try_verify_on_current_screen(self.page, clean_target)
+            if res_tasks["status"] != "not_here":
+                return res_tasks
+
+        # 2) Open /my-tasks and inspect rows, panels, and filter tabs (قيد التنفيذ / قيد المراجعة / تم الدفع)
+        self.open_my_tasks()
+        if clean_target:
+            try:
+                self.select_task(clean_target)
+            except Exception:  # noqa: BLE001
+                pass
+        res_my = brain.inspect_my_tasks_and_confirm(self.page, clean_target)
+        if res_my["status"] != "not_here":
+            return res_my
+
+        # 3) Diagnose cleanly instead of reloading /my-tasks in a 60s-240s loop
+        state = res_my.get("state") or self.perceive(clean_target)
+        log.warning(
+            "brain: verify button not found for @%s | %s | visible_actions=%s",
+            clean_target,
+            state.get("summary"),
+            state.get("visible_actions", [])[:10],
+        )
+        self.dump("verify_not_found_%s" % (clean_target or "unknown"))
+        return {"status": "not_found", "verdict": "", "state": state}
+
+    def confirm_task(self, card_id: str = "", handle: str = "", wait_sec: int = 16) -> bool:
         """Press the platform's own 'verify my follow' button."""
         selectors = []
         if card_id:
@@ -652,14 +718,20 @@ class PRSocial:
             selectors.append("[data-prbot-mytask='%s'] [data-go='apicheck']" % handle)
         selectors.append("[data-prbot-panel='1'] [data-go='apicheck']")
         selectors.append("[data-go='apicheck']")
-        sleep_jitter(1.0, 1.8)
+        sleep_jitter(0.6, 1.2)
         deadline = time.time() + max(0, wait_sec)
         while True:
+            state = self.perceive(handle)
+            hit = brain.find_verify_for_target(state, handle)
+            if hit and brain.click_hit(self.page, hit, once=True):
+                self.page.wait_for_timeout(2000)
+                log.info("pr.social: 'verify my follow' pressed")
+                return True
             for selector in selectors:
                 try:
                     for btn in self.page.locator(selector).locator("visible=true").all()[:6]:
                         if click_once(btn):
-                            self.page.wait_for_timeout(2500)
+                            self.page.wait_for_timeout(2000)
                             log.info("pr.social: 'verify my follow' pressed")
                             return True
                 except Exception:  # noqa: BLE001
@@ -667,37 +739,17 @@ class PRSocial:
             try:
                 for text_btn in self.page.locator("button, [role='button']").filter(has_text=CONFIRM_BTN_RE).locator("visible=true").all()[:6]:
                     if click_once(text_btn):
-                        self.page.wait_for_timeout(2500)
+                        self.page.wait_for_timeout(2000)
                         log.info("pr.social: 'verify my follow' pressed (text)")
                         return True
             except Exception:  # noqa: BLE001
                 pass
             if time.time() >= deadline:
                 break
-            log.info("pr.social: waiting for the confirm button to appear")
-            self.page.wait_for_timeout(4000)
-            try:
-                self.page.reload(wait_until="domcontentloaded")
-                self.page.wait_for_timeout(2000)
-                if handle and "/my-tasks" in (self.page.url or ""):
-                    self.my_tasks()
-                    self.select_task(handle)
-            except Exception:  # noqa: BLE001
-                break
-        btn = find_first(
-            self.page,
-            [Spec("role", "button", name=CONFIRM_BTN_RE)],
-            timeout_ms=4000,
-        )
-        if btn is None:
-            log.info("pr.social: no confirm button on screen")
-            return False
-        if not click_safe(btn):
-            log.warning("pr.social: confirm button click failed")
-            return False
-        self.page.wait_for_timeout(2500)
-        log.info("pr.social: 'verify my follow' pressed")
-        return True
+            log.info("pr.social: waiting briefly for the confirm button (%s)", state.get("summary"))
+            self.page.wait_for_timeout(3000)
+        log.info("pr.social: no confirm button on screen")
+        return False
 
     def has_confirm_button(self) -> bool:
         """True when any visible verify/confirm button is on the screen."""
