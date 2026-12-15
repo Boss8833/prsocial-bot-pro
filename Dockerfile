@@ -25,11 +25,11 @@ COPY package.json ./
 RUN npm install --legacy-peer-deps --no-audit --no-fund
 
 COPY . .
-RUN npm run build && mkdir -p /app/prsocial-bot/state
+RUN npm run build && npm prune --omit=dev --legacy-peer-deps && mkdir -p /app/prsocial-bot/state
 
 ENV NODE_ENV=production \
     PORT=3000
 
 EXPOSE 3000
 
-CMD ["node", "--experimental-strip-types", "server.ts"]
+CMD ["node", "--max-old-space-size=128", "--experimental-strip-types", "server.ts"]

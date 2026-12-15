@@ -1,6 +1,7 @@
 """The task loop: pick -> start -> act on Instagram -> confirm -> verify -> record."""
 from __future__ import annotations
 
+import gc
 import json
 import os
 import re
@@ -1121,6 +1122,7 @@ class Engine:
                 errors = 0
             else:
                 errors += 1
+            gc.collect()
             sleep_jitter(delay_min, delay_max)
 
         stats = self.ledger.stats()

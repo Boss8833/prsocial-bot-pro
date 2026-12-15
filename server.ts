@@ -332,34 +332,50 @@ print(json.dumps(out))
   return { pythonOk: false, playwrightOk: false, requestsOk: false, chromiumPath: "" };
 }
 
-function readLedgerSnapshot(): {
+type LedgerSnapshot = {
   stats: { total: number; completed: number; failed: number; reviewing: number; rejected: number; skipped: number; earned: number; pending: number };
   recent: Array<Record<string, unknown>>;
-} {
-  const empty = {
+};
+
+let cachedLedger: { mtimeMs: number; size: number; checkedAt: number; data: LedgerSnapshot } | null = null;
+
+function readLedgerSnapshot(): LedgerSnapshot {
+  const empty: LedgerSnapshot = {
     stats: { total: 0, completed: 0, failed: 0, reviewing: 0, rejected: 0, skipped: 0, earned: 0, pending: 0 },
     recent: [],
   };
   if (!fs.existsSync(LEDGER_PATH)) return empty;
-  const res = runPythonHelper(
-    `
+  const now = Date.now();
+  try {
+    const st = fs.statSync(LEDGER_PATH);
+    if (
+      cachedLedger &&
+      cachedLedger.mtimeMs === st.mtimeMs &&
+      cachedLedger.size === st.size &&
+      now - cachedLedger.checkedAt < 10_000
+    ) {
+      return cachedLedger.data;
+    }
+    const res = runPythonHelper(
+      `
 import json, sys
 from prbot.ledger import Ledger
 l = Ledger(sys.argv[1])
 print(json.dumps({"stats": l.stats(), "recent": l.recent(40)}, ensure_ascii=False))
 l.close()
 `,
-    [LEDGER_PATH],
-    5000
-  );
-  if (res.ok) {
-    try {
-      return JSON.parse(res.stdout.trim());
-    } catch {
-      return empty;
+      [LEDGER_PATH],
+      5000
+    );
+    if (res.ok) {
+      const parsed = JSON.parse(res.stdout.trim()) as LedgerSnapshot;
+      cachedLedger = { mtimeMs: st.mtimeMs, size: st.size, checkedAt: now, data: parsed };
+      return parsed;
     }
+  } catch {
+    // ignore read errors
   }
-  return empty;
+  return cachedLedger ? cachedLedger.data : empty;
 }
 
 function readLogTail(maxLines = 150): string[] {
@@ -367,7 +383,21 @@ function readLogTail(maxLines = 150): string[] {
     if (!fs.existsSync(LOG_PATH)) {
       return supervisor.logBuffer.slice(-maxLines);
     }
-    const content = fs.readFileSync(LOG_PATH, "utf8");
+    const st = fs.statSync(LOG_PATH);
+    const maxBytes = 65_536;
+    let content = "";
+    if (st.size <= maxBytes) {
+      content = fs.readFileSync(LOG_PATH, "utf8");
+    } else {
+      const fd = fs.openSync(LOG_PATH, "r");
+      try {
+        const buf = Buffer.allocUnsafe(maxBytes);
+        const bytesRead = fs.readSync(fd, buf, 0, maxBytes, st.size - maxBytes);
+        content = buf.subarray(0, bytesRead).toString("utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
     const lines = content.split(/\r?\n/).filter(Boolean);
     return lines.slice(-maxLines);
   } catch {

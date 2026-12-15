@@ -16,6 +16,12 @@ DEFAULT_UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
+HEADLESS_SHELL_CANDIDATES = [
+    "/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell",
+    "/ms-playwright/chromium_headless_shell-*/chrome-linux/headless_shell",
+    os.path.expanduser("~/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell"),
+]
+
 CHROMIUM_CANDIDATES = [
     "/usr/local/bin/chromium",
     "/usr/local/bin/chromium-browser",
@@ -24,28 +30,39 @@ CHROMIUM_CANDIDATES = [
     "/usr/bin/google-chrome",
     "/ms-playwright/chromium-*/chrome-linux/chrome",
     "/ms-playwright/chromium-*/chrome-linux64/chrome",
-    "/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell",
     os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux/chrome"),
-    os.path.expanduser("~/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell"),
 ]
 
 
-def find_chromium() -> Optional[str]:
-    """Locate a Chromium/Chrome binary usable by Playwright."""
-    configured = os.environ.get("PRBOT_CHROMIUM", "")
-    if configured and os.path.exists(configured):
-        return configured
-    for cand in CHROMIUM_CANDIDATES:
-        if "*" in cand:
-            import glob
+def _pick_first_existing(candidates: list[str]) -> Optional[str]:
+    import glob
 
+    for cand in candidates:
+        if "*" in cand:
             hits = sorted(glob.glob(cand))
             if hits:
                 return hits[-1]
         elif os.path.exists(cand):
             return cand
-    found = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
-    return found
+    return None
+
+
+def find_chromium(headless: bool = True) -> Optional[str]:
+    """Locate a Chromium/Chrome binary usable by Playwright."""
+    configured = os.environ.get("PRBOT_CHROMIUM", "")
+    if configured and os.path.exists(configured):
+        return configured
+    if headless:
+        shell = _pick_first_existing(HEADLESS_SHELL_CANDIDATES)
+        if shell:
+            return shell
+    found_full = _pick_first_existing(CHROMIUM_CANDIDATES)
+    if found_full:
+        return found_full
+    shell = _pick_first_existing(HEADLESS_SHELL_CANDIDATES)
+    if shell:
+        return shell
+    return shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
 
 
 def proxy_options(proxy: str) -> Optional[dict[str, str]]:
@@ -99,11 +116,22 @@ def launch(ctx: Config, profile_dir: str, headless: Optional[bool] = None):
 
     bcfg = ctx.get("browser", {})
     headless = bcfg.get("headless", True) if headless is None else headless
-    executable = bcfg.get("executable_path") or find_chromium()
-    viewport = bcfg.get("viewport") or {"width": 1280, "height": 900}
+    executable = bcfg.get("executable_path") or find_chromium(headless=bool(headless))
+    viewport = bcfg.get("viewport") or {"width": 1024, "height": 768}
     args = [
         "--no-sandbox",
         "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-software-rasterizer",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-default-apps",
+        "--mute-audio",
+        "--disable-remote-fonts",
+        "--autoplay-policy=document-user-activation-required",
+        "--renderer-process-limit=1",
+        "--js-flags=--max-old-space-size=160",
         "--disable-blink-features=AutomationControlled",
         "--no-first-run",
         "--no-default-browser-check",
@@ -130,6 +158,14 @@ def launch(ctx: Config, profile_dir: str, headless: Optional[bool] = None):
     )
     context.set_default_timeout(int(bcfg.get("timeout_ms") or 30000))
     _harden(context)
+    if bcfg.get("low_memory", True):
+        try:
+            context.route(
+                "**/*.{mp4,webm,m4v,mov,woff,woff2,ttf,otf}",
+                lambda route: route.abort(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("low-memory media route failed: %s", exc)
     seed_cookies(context, bcfg.get("cookies_file") or "", mode=str(bcfg.get("seed_mode") or "missing_only"))
     return playwright, context
 

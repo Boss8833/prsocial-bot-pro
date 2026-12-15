@@ -39,7 +39,7 @@ export default function App() {
   useEffect(() => {
     loadOverview();
     loadConfig();
-    const timer = setInterval(loadOverview, 4000);
+    const timer = setInterval(loadOverview, 6000);
     return () => clearInterval(timer);
   }, [loadOverview, loadConfig]);
 
