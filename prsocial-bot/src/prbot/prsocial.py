@@ -104,11 +104,11 @@ class PRSocial:
     def open_tasks(self) -> bool:
         log.info("pr.social: opening tasks page")
         self._goto_retry(self.base + self.tasks_path)
-        self.page.wait_for_timeout(1200)
+        self.page.wait_for_timeout(550)
         if "/login" in self.page.url:
             raise RuntimeError("pr.social session expired (redirected to /login)")
         self._select_network_filter()
-        self.wait_until_settled(timeout_sec=6.0, require_content=False)
+        self.wait_until_settled(timeout_sec=5.0, require_content=False)
         rounds = 1 if self.ctx.get("browser.low_memory", True) else 3
         self._scroll_tasks(rounds=rounds)
         try:
@@ -135,7 +135,7 @@ class PRSocial:
                 timeout_ms=2200,
             )
             if btn is not None and click_safe(btn, timeout_ms=3000):
-                sleep_jitter(0.8, 1.4)
+                sleep_jitter(0.3, 0.6)
                 for _ in range(8):
                     try:
                         txt = self.page.inner_text("body") or ""
@@ -143,7 +143,7 @@ class PRSocial:
                             break
                     except Exception:  # noqa: BLE001
                         break
-                    self.page.wait_for_timeout(500)
+                    self.page.wait_for_timeout(300)
                 log.info("pr.social: selected Instagram filter tab")
         except Exception:  # noqa: BLE001
             pass
@@ -235,14 +235,14 @@ class PRSocial:
 
         for target in candidates:
             if click_safe(target, timeout_ms=8000):
-                sleep_jitter(1.0, 1.8)
+                sleep_jitter(0.35, 0.7)
                 if self.card_open():
                     return True
         # Final fallback: trigger DOM click on the card container directly
         try:
             if container.count():
                 container.evaluate("el => el.click()")
-                sleep_jitter(1.2, 2.0)
+                sleep_jitter(0.5, 0.9)
         except Exception:  # noqa: BLE001
             pass
         return self.card_open()
@@ -289,7 +289,7 @@ class PRSocial:
         If the task is already started (verify button or 'قيد التنفيذ' is
         visible), returns True without wasting time looking for 'بدء'.
         """
-        sleep_jitter(0.5, 1.0)
+        sleep_jitter(0.15, 0.35)
         if self.has_confirm_button():
             log.info("pr.social: verify button already visible, task already started")
             return True
@@ -354,7 +354,7 @@ class PRSocial:
                 log.warning("pr.social: the platform says another task is still running")
         log.info("pr.social: start button %s", "clicked" if clicked else "NOT found")
         if clicked:
-            self.page.wait_for_timeout(2000)
+            self.page.wait_for_timeout(700)
         return clicked
 
     def read_steps(self, card_id: str = "") -> dict[str, Any]:
@@ -511,10 +511,10 @@ class PRSocial:
         """Open the cabinet page that lists every task of the account."""
         log.info("pr.social: opening my-tasks page")
         self._goto_retry(self.base + "/my-tasks")
-        self.page.wait_for_timeout(1400)
+        self.page.wait_for_timeout(600)
         if "/login" in self.page.url:
             raise RuntimeError("pr.social session expired (redirected to /login)")
-        self.wait_until_settled(timeout_sec=6.0, require_content=True)
+        self.wait_until_settled(timeout_sec=5.0, require_content=True)
         return True
 
     def my_tasks(self) -> dict[str, Any]:
@@ -690,7 +690,7 @@ class PRSocial:
         if check_tasks_first and "/tasks" not in cur_url:
             log.info("brain: returning to pr.social/tasks to look for @%s", clean_target)
             self._goto_retry(self.base + self.tasks_path)
-            self.page.wait_for_timeout(1200)
+            self.page.wait_for_timeout(550)
             if "/login" in (self.page.url or ""):
                 raise RuntimeError("pr.social session expired (redirected to /login)")
             res_tasks = brain.try_verify_on_current_screen(self.page, clean_target)

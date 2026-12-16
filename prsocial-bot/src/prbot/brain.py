@@ -90,7 +90,7 @@ def wait_settled(page, target: str = "", timeout_sec: float = 8.0, require_conte
         )
         if not loading and has_content:
             return last
-        page.wait_for_timeout(650)
+        page.wait_for_timeout(350)
         last = perceive(page, target)
     return last
 
@@ -167,7 +167,7 @@ def try_verify_on_current_screen(page, target: str) -> dict[str, Any]:
     if hit:
         if click_hit(page, hit, once=True):
             log.info("brain: clicked 'verify my follow' on %s", state.get("path") or state.get("url"))
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(900)
             after = perceive(page, clean_target)
             return {"status": "confirmed", "verdict": (after.get("modal") or {}).get("verdict", ""), "state": after}
 
@@ -181,13 +181,13 @@ def try_verify_on_current_screen(page, target: str) -> dict[str, Any]:
         log.info("brain: clicking 'مواصلة' banner (%s)", cnt.get("context", "")[:80])
         if not click_hit(page, cnt.get("hit", "")):
             continue
-        page.wait_for_timeout(1200)
-        after = wait_settled(page, clean_target, timeout_sec=4.0, require_content=False)
+        page.wait_for_timeout(600)
+        after = wait_settled(page, clean_target, timeout_sec=3.5, require_content=False)
         log.info("brain: after 'مواصلة' -> %s", after.get("summary"))
         hit2 = find_verify_for_target(after, clean_target)
         if hit2 and click_hit(page, hit2, once=True):
             log.info("brain: clicked 'verify my follow' after 'مواصلة' for @%s", clean_target)
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(900)
             final_s = perceive(page, clean_target)
             return {"status": "confirmed", "verdict": (final_s.get("modal") or {}).get("verdict", ""), "state": final_s}
         amodal = after.get("modal") or {}
@@ -244,8 +244,8 @@ def click_next_task(page) -> dict[str, Any]:
     if not click_hit(page, nxt[0].get("hit", "")):
         return {"clicked": False, "state": state}
     log.info("brain: clicked 'المهمة التالية' from modal")
-    page.wait_for_timeout(1400)
-    after = wait_settled(page, "", timeout_sec=4.0, require_content=False)
+    page.wait_for_timeout(600)
+    after = wait_settled(page, "", timeout_sec=3.5, require_content=False)
     log.info("brain: after 'المهمة التالية' -> %s", after.get("summary"))
     return {"clicked": True, "state": after}
 

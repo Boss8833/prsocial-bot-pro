@@ -132,7 +132,7 @@ def follow(page, url: str, base_url: str, timeout_sec: int = 45) -> bool:
         url = "%s/%s/" % (base_url.rstrip("/"), url.strip("/@"))
     log.info("instagram: following %s", url)
     page.goto(url, wait_until="domcontentloaded")
-    sleep_jitter(1.4, 2.2)
+    sleep_jitter(0.6, 1.1)
     _dismiss_popups(page)
 
     username = _username_from(page.url) or _username_from(url)
@@ -157,7 +157,7 @@ def follow(page, url: str, base_url: str, timeout_sec: int = 45) -> bool:
             break
         if ig_state.get("dismiss_buttons"):
             _dismiss_popups(page)
-        page.wait_for_timeout(750)
+        page.wait_for_timeout(450)
 
     try:
         page.mouse.wheel(0, 220)
@@ -230,7 +230,7 @@ def follow(page, url: str, base_url: str, timeout_sec: int = 45) -> bool:
                 return True
             if cur_s.get("dismiss_buttons"):
                 _dismiss_popups(page)
-            page.wait_for_timeout(650)
+            page.wait_for_timeout(400)
         if attempt == 0:
             log.info("instagram: reloading %s to check the follow again", username)
             try:

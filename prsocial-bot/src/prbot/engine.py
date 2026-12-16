@@ -366,15 +366,28 @@ class Engine:
         return ok
 
     def ensure_instagram(self) -> bool:
-        """Make sure the Instagram session is live, using the persistent Instagram tab."""
+        """Make sure the Instagram session is live, probing context cookies before loading IG home."""
         if self._ig_ready:
             return True
+        if not self.ig_error:
+            try:
+                ck_list = self.context.cookies("https://www.instagram.com") or []
+                has_sid = any(
+                    str(c.get("name") or "") == "sessionid" and str(c.get("value") or "").strip()
+                    for c in ck_list
+                )
+                if has_sid:
+                    log.info("instagram: fast-verified live sessionid cookie without pre-loading homepage")
+                    self._ig_ready = True
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
         tab, is_dual = self._get_ig_tab()
         try:
             from .auth import _instagram_logged_in
 
             tab.goto(self.ig_base + "/", wait_until="domcontentloaded")
-            tab.wait_for_timeout(1800)
+            tab.wait_for_timeout(1200)
             if _instagram_logged_in(tab, timeout_sec=15):
                 self._ig_ready = True
                 self.ig_error = ""
@@ -391,7 +404,7 @@ class Engine:
                     continue
                 try:
                     tab.goto(self.ig_base + "/", wait_until="domcontentloaded")
-                    tab.wait_for_timeout(2200)
+                    tab.wait_for_timeout(1500)
                     if _instagram_logged_in(tab, timeout_sec=20):
                         log.info("instagram: %s brought the session back", source)
                         self._ig_ready = True
@@ -541,7 +554,7 @@ class Engine:
                     detail="the card of the task did not open",
                 )
                 return "skipped"
-            self.prs.page.wait_for_timeout(600 if modal_already_open else 800)
+            self.prs.page.wait_for_timeout(250 if modal_already_open else 400)
             picked = (card.get("handles") or [""])[0].lstrip("@")
 
             if (
@@ -610,7 +623,7 @@ class Engine:
                         break
                     if self.prs.refusal_message() or self.prs.follow_review_hold():
                         break
-                    time.sleep(0.8)
+                    time.sleep(0.4)
                 if task_started:
                     break
 
@@ -1137,8 +1150,8 @@ class Engine:
                     modal_open = True
 
             if card is None:
-                # 1) Reconcile reviewing tasks + inspect cabinet only when needed (every 4 tasks or after issues)
-                cabinet_due = self._need_cabinet_check or (done % 4 == 0)
+                # 1) Reconcile reviewing tasks + inspect cabinet once per cycle (every 12 tasks or after issues)
+                cabinet_due = self._need_cabinet_check or (done > 0 and done % 12 == 0)
                 if cabinet_due:
                     self._last_mytasks = {}
                     try:
@@ -1486,7 +1499,7 @@ class Engine:
                     or (deadline and time.time() >= deadline)
                     or (target_balance and self.ledger.stats().get("earned", 0) >= target_balance)
                 )
-                if not will_stop and (done % 5 != 0):
+                if not will_stop and (done % 12 != 0):
                     nxt_res = brain.click_next_task(self.prs.page)
                     nxt_state = nxt_res.get("state") or {}
                     nxt_modal = nxt_state.get("modal") or {}
@@ -1509,7 +1522,7 @@ class Engine:
                         self.prs.close_modal()
                 else:
                     self.prs.close_modal()
-                sleep_jitter(1.2, 2.5)
+                sleep_jitter(0.5, 1.2)
             else:
                 self.prs.close_modal()
                 sleep_jitter(delay_min, delay_max)
