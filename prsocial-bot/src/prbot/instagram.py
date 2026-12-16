@@ -195,10 +195,22 @@ def follow(page, url: str, base_url: str, timeout_sec: int = 45) -> bool:
             min(12000, timeout_sec * 1000),
         )
         if btn is None:
-            _LAST_ISSUE = "not_found"
-            log.warning("instagram: follow button not found for %s (url=%s)", username, page.url)
-            return False
-        if not click_safe(btn):
+            if brain.recover_ig_with_ai(page, username):
+                ig_after = brain.perceive_instagram(page)
+                if ig_after.get("screen") == "already_following" or _label_present(page, UNFOLLOW_LABELS):
+                    log.info("instagram: already following %s after AI recovery", username)
+                    return True
+                for fb in (ig_after.get("follow_buttons") or [])[:1]:
+                    if brain.click_ig_hit(page, fb.get("hit", ""), timeout_ms=5000):
+                        clicked_follow = True
+                        break
+                if not clicked_follow:
+                    clicked_follow = _click_label(page, FOLLOW_LABELS, timeout_ms=6000)
+            if not clicked_follow:
+                _LAST_ISSUE = "not_found"
+                log.warning("instagram: follow button not found for %s (url=%s)", username, page.url)
+                return False
+        elif not click_safe(btn):
             _LAST_ISSUE = "not_found"
             return False
 

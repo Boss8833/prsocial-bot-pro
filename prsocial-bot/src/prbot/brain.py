@@ -336,14 +336,19 @@ def click_ig_hit(page, hit_id: str, timeout_ms: int = 5000) -> bool:
         return False
 
 
-def recover_with_ai(page, target: str) -> bool:
+def recover_with_ai(
+    page,
+    target: str,
+    goal: str = "verify_task",
+    sequence: list[str] | None = None,
+) -> bool:
     """Optional Gemini fallback: ask Gemini what single safe click/navigation to try on an unfamiliar screen."""
     from . import brain_ai
 
     if not brain_ai.available():
         return False
     state = perceive(page, target)
-    decision = brain_ai.decide_recovery(state, target, goal="verify_task")
+    decision = brain_ai.decide_recovery(state, target, goal=goal, sequence=sequence)
     if not decision:
         return False
     act = decision.get("action")
@@ -351,6 +356,26 @@ def recover_with_ai(page, target: str) -> bool:
         if click_hit(page, decision["hit"]):
             page.wait_for_timeout(1400)
             return True
+    elif act == "open_tasks":
+        try:
+            url = str(page.url or "")
+            base = url.split("/tasks")[0].split("/my-tasks")[0].rstrip("/")
+            if base.startswith("http"):
+                page.goto(base + "/tasks", wait_until="domcontentloaded")
+                page.wait_for_timeout(1200)
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+    elif act == "open_my_tasks":
+        try:
+            url = str(page.url or "")
+            base = url.split("/tasks")[0].split("/my-tasks")[0].rstrip("/")
+            if base.startswith("http"):
+                page.goto(base + "/my-tasks", wait_until="domcontentloaded")
+                page.wait_for_timeout(1200)
+                return True
+        except Exception:  # noqa: BLE001
+            return False
     elif act == "reload":
         try:
             page.reload(wait_until="domcontentloaded")
@@ -362,6 +387,31 @@ def recover_with_ai(page, target: str) -> bool:
         try:
             page.go_back(wait_until="domcontentloaded")
             page.wait_for_timeout(1200)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
+def recover_ig_with_ai(page, username: str) -> bool:
+    """Optional Gemini fallback for unfamiliar Instagram dialogs or overlays."""
+    from . import brain_ai
+
+    if not brain_ai.available():
+        return False
+    ig_state = perceive_instagram(page)
+    decision = brain_ai.decide_ig_recovery(ig_state, username)
+    if not decision:
+        return False
+    act = decision.get("action")
+    if act == "click" and decision.get("hit"):
+        if click_ig_hit(page, decision["hit"], timeout_ms=5000):
+            page.wait_for_timeout(1200)
+            return True
+    elif act == "reload":
+        try:
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_timeout(1400)
             return True
         except Exception:  # noqa: BLE001
             return False

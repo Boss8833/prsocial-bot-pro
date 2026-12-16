@@ -355,9 +355,12 @@ function runPythonHelper(code: string, args: string[] = [], timeoutMs = 15000): 
 let cachedEnvCheck: { checkedAt: number; pythonOk: boolean; playwrightOk: boolean; requestsOk: boolean; chromiumPath: string } | null = null;
 
 function checkEnvironment(force = false): { pythonOk: boolean; playwrightOk: boolean; requestsOk: boolean; chromiumPath: string } {
+  if (!force && supervisor.child && cachedEnvCheck) {
+    return cachedEnvCheck;
+  }
   const now = Date.now();
   const ttlMs = cachedEnvCheck?.playwrightOk && cachedEnvCheck?.chromiumPath ? 600_000 : 60_000;
-  if (!force && cachedEnvCheck && (now - cachedEnvCheck.checkedAt < ttlMs || (supervisor.child && cachedEnvCheck))) {
+  if (!force && cachedEnvCheck && now - cachedEnvCheck.checkedAt < ttlMs) {
     return cachedEnvCheck;
   }
   const res = runPythonHelper(
@@ -412,7 +415,7 @@ function readLedgerSnapshot(): LedgerSnapshot {
   const now = Date.now();
   try {
     const st = fs.statSync(LEDGER_PATH);
-    const minCheckMs = supervisor.child ? 20_000 : 10_000;
+    const minCheckMs = supervisor.child ? 30_000 : 10_000;
     if (
       cachedLedger &&
       ((cachedLedger.mtimeMs === st.mtimeMs && cachedLedger.size === st.size) || now - cachedLedger.checkedAt < minCheckMs)
@@ -486,8 +489,8 @@ function spawnBotCycle(): void {
   ensureDirsAndConfig();
   clearStaleBrowserLock();
 
-  // Rotate Chromium cleanly every 25 tasks by default to avoid long-run RAM bloat on 512MB hosts
-  const cycleTasks = Math.max(0, Number(process.env.PRBOT_CYCLE_TASKS ?? 25) || 25);
+  // Rotate Chromium cleanly every 12 tasks by default to keep RSS comfortably below 512MB
+  const cycleTasks = Math.max(0, Number(process.env.PRBOT_CYCLE_TASKS ?? 12) || 12);
   const args = [
     "-m",
     "prbot.cli",
@@ -514,7 +517,7 @@ function spawnBotCycle(): void {
       ...process.env,
       PYTHONPATH: BOT_SRC,
       PYTHONUNBUFFERED: "1",
-      NODE_OPTIONS: "--max-old-space-size=64",
+      NODE_OPTIONS: "--max-old-space-size=48",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

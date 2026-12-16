@@ -81,6 +81,23 @@ class Engine:
         except Exception:  # noqa: BLE001
             return self.prs.page, False
 
+    def _release_ig_tab(self) -> None:
+        """Free Instagram SPA memory right after switching back to PR.SOCIAL when low_memory is enabled."""
+        if not bool(self.ctx.get("browser.low_memory", True)):
+            return
+        pg = self._ig_page
+        self._ig_page = None
+        if pg is not None:
+            try:
+                pg.goto("about:blank")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if not pg.is_closed():
+                    pg.close()
+            except Exception:  # noqa: BLE001
+                pass
+
     def _trim_extra_tabs(self) -> None:
         """Close any stray popup tabs beyond the PR.SOCIAL main tab and persistent IG tab."""
         try:
@@ -345,6 +362,7 @@ class Engine:
                     self.prs.page.bring_to_front()
                 except Exception:  # noqa: BLE001
                     pass
+                self._release_ig_tab()
         return ok
 
     def ensure_instagram(self) -> bool:
@@ -405,6 +423,7 @@ class Engine:
                     self.prs.page.bring_to_front()
                 except Exception:  # noqa: BLE001
                     pass
+                self._release_ig_tab()
 
     # ------------------------------------------------------------------ waiting
     def _modal_verdict(self, target: str = "") -> str:
@@ -715,8 +734,14 @@ class Engine:
                 return "rate_limited" if issue == "rate_limited" else "failed"
 
             self.write_status("working", "تم تنفيذ المتابعة لـ @%s — جاري التحقق على PR.SOCIAL" % (target or "?"))
+            seq_trace = [
+                "opened_card:%s" % (target or "?"),
+                "started:%s" % (steps.get("type") or "follow"),
+                "ig_action_ok:%s" % bool(action_ok),
+                "return_prsocial_and_verify",
+            ]
             confirm_res = self.prs.return_and_confirm(
-                target=target, card_id=card.get("id", ""), check_tasks_first=True
+                target=target, card_id=card.get("id", ""), check_tasks_first=True, sequence=seq_trace
             )
             c_status = confirm_res.get("status", "not_found")
             c_verdict = confirm_res.get("verdict", "")

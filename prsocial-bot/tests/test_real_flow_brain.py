@@ -354,9 +354,20 @@ def main() -> int:
         st_ai = brain.perceive(page, "iliatopuria")
         os.environ["GEMINI_API_KEY"] = "test-key-local"
         brain_ai._LAST_CALL_AT = 0.0
-        dec = brain_ai.decide_recovery(st_ai, "iliatopuria", goal="verify_task", endpoint_url=base + "/mock-ai")
+        dec = brain_ai.decide_recovery(
+            st_ai,
+            "iliatopuria",
+            goal="verify_task",
+            endpoint_url=base + "/mock-ai",
+            sequence=["opened_card:iliatopuria", "ig_action_ok:True", "return_prsocial"],
+        )
+        brain_ai._LAST_CALL_AT = 0.0
+        page.goto(base + "/ig_popup_follow")
+        st_ig_ai = brain.perceive_instagram(page)
+        dec_ig = brain_ai.decide_ig_recovery(st_ig_ai, "test_user", endpoint_url=base + "/mock-ai")
         os.environ.pop("GEMINI_API_KEY", None)
         check("Case 7 brain_ai returned valid click candidate", dec.get("action") == "click" and bool(dec.get("hit")), dec)
+        check("Case 7 brain_ai IG recovery returned click or valid decision", dec_ig.get("action") in ("click", "reload", "skip"), dec_ig)
 
         # Case 8: Smart pick_card picks highest reward & single-step follow tiebreak
         picked = prs.pick_card([

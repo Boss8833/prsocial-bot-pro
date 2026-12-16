@@ -666,7 +666,7 @@ class PRSocial:
         return bool(re.search(r"(مهمة أخرى قيد التنفيذ|مهمة اخري قيد التنفيذ)", body))
 
     def return_and_confirm(
-        self, target: str, card_id: str = "", check_tasks_first: bool = True
+        self, target: str, card_id: str = "", check_tasks_first: bool = True, sequence: list[str] | None = None
     ) -> dict[str, Any]:
         """See the current state, find the active task on /tasks or /my-tasks, and click Verify.
 
@@ -681,6 +681,10 @@ class PRSocial:
             res0 = brain.try_verify_on_current_screen(self.page, clean_target)
             if res0["status"] != "not_here":
                 return res0
+            if brain.recover_with_ai(self.page, clean_target, goal="verify_task", sequence=(sequence or []) + ["check_current_tasks_modal"]):
+                res_ai0 = brain.try_verify_on_current_screen(self.page, clean_target)
+                if res_ai0["status"] != "not_here":
+                    return res_ai0
 
         # 1) Check /tasks (where the human stays in video 339_a3c6662f.mp4)
         if check_tasks_first and "/tasks" not in cur_url:

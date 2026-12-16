@@ -137,7 +137,7 @@ def launch(ctx: Config, profile_dir: str, headless: Optional[bool] = None):
         "--disable-site-isolation-trials",
         "--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,MediaRouter,OptimizationHints,AudioServiceOutOfProcess",
         "--renderer-process-limit=1",
-        "--js-flags=--max-old-space-size=%d" % (96 if low_mem else 160),
+        "--js-flags=--max-old-space-size=%d" % (64 if low_mem else 144),
         "--disk-cache-size=1",
         "--media-cache-size=1",
         "--aggressive-cache-discard",
@@ -149,8 +149,10 @@ def launch(ctx: Config, profile_dir: str, headless: Optional[bool] = None):
         "--disable-renderer-backgrounding",
         "--password-store=basic",
     ]
-    if low_mem and headless and bool(bcfg.get("single_tab", False)):
-        args.extend(["--no-zygote", "--single-process"])
+    if low_mem and headless:
+        args.append("--no-zygote")
+        if bool(bcfg.get("single_tab", False)):
+            args.append("--single-process")
     log.info("launching chromium (headless=%s low_mem=%s) profile=%s", headless, low_mem, profile_dir)
     _clear_stale_lock(profile_dir)
     playwright = sync_playwright().start()
