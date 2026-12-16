@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: prsocial-bot-console
+    name: prsocial-bot-pro
     runtime: docker
     plan: free
     autoDeploy: true
@@ -20,7 +20,17 @@ services:
         sync: false
       - key: PRBOT_CYCLE_TASKS
         value: "25"
+      - key: PRBOT_CYCLE_TASKS
+        value: "25"
       - key: PRBOT_PROXY
+        sync: false
+      - key: PRBOT_TELEGRAM_TOKEN
+        sync: false
+      - key: PRBOT_TELEGRAM_CHAT_ID
+        sync: false
+      - key: PRBOT_KEEPALIVE_URL
+        sync: false
+      - key: GEMINI_API_KEY
         sync: false
       - key: PRBOT_TELEGRAM_TOKEN
         sync: false

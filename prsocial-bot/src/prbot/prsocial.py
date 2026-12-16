@@ -169,7 +169,8 @@ class PRSocial:
                   skip_targets: Optional[set] = None) -> Optional[dict[str, Any]]:
         wanted = [str(n).lower() for n in (networks or ["instagram"])]
         skip = {str(s).lower().lstrip("@") for s in (skip_targets or set())}
-        for card in cards:
+        eligible: list[tuple[float, int, int, dict[str, Any]]] = []
+        for idx, card in enumerate(cards):
             if card.get("status") in ("done", "busy", "verifying"):
                 continue
             network = (card.get("network") or "").lower()
@@ -191,8 +192,13 @@ class PRSocial:
                 continue
             if skip and all(h in skip for h in handles):
                 continue
-            return card
-        return None
+            blob = (str(card.get("title") or "") + " " + str(card.get("text") or "")).lower()
+            is_single_follow = 0 if any(w in blob for w in ("إعجاب", "لايك", "like", "منشور")) else 1
+            eligible.append((reward, is_single_follow, -idx, card))
+        if not eligible:
+            return None
+        eligible.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        return eligible[0][3]
 
     def card_open(self, handle: str = "") -> bool:
         """True when the card of the task is really open.

@@ -121,10 +121,19 @@ export function OperationsView({
           <div className="text-2xl font-semibold text-slate-900 font-mono-tabular">
             {stats.completed}
           </div>
-          <div className="text-xs text-slate-500 mt-1.5 flex items-center gap-2">
+          <div className="text-xs text-slate-500 mt-1.5 flex flex-wrap items-center gap-2">
             <span>مراجعة: <strong className="font-mono-tabular text-slate-700">{stats.reviewing}</strong></span>
             <span aria-hidden="true">·</span>
             <span>فشل: <strong className="font-mono-tabular text-red-700">{stats.failed}</strong></span>
+            <span aria-hidden="true">·</span>
+            <span>
+              النجاح:{" "}
+              <strong className="font-mono-tabular text-emerald-700">
+                {stats.completed + stats.reviewing + stats.failed > 0
+                  ? Math.round(((stats.completed + stats.reviewing) / (stats.completed + stats.reviewing + stats.failed)) * 100)
+                  : 100}%
+              </strong>
+            </span>
           </div>
         </div>
 

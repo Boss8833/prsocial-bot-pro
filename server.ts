@@ -70,6 +70,37 @@ function cleanCookieToken(val: string | undefined, prefix: string): string {
   return s;
 }
 
+function updateInstagramSessionId(rawId: string): boolean {
+  const cleanId = cleanCookieToken(rawId, "sessionid=");
+  if (!cleanId) return false;
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  let existing: Array<Record<string, unknown>> = [];
+  if (fs.existsSync(COOKIES_PATH)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(COOKIES_PATH, "utf8"));
+      if (Array.isArray(parsed)) existing = parsed;
+    } catch {
+      existing = [];
+    }
+  }
+  existing = existing.filter(
+    (c) => !(c.name === "sessionid" && String(c.domain || "").includes("instagram"))
+  );
+  const entry = {
+    name: "sessionid",
+    value: cleanId,
+    domain: ".instagram.com",
+    path: "/",
+    httpOnly: true,
+    secure: true,
+    sameSite: "Lax",
+  };
+  existing.push(entry);
+  fs.writeFileSync(COOKIES_PATH, JSON.stringify(existing, null, 2), { mode: 0o600 });
+  fs.writeFileSync(SESSIONID_PATH, JSON.stringify([entry], null, 2), { mode: 0o600 });
+  return true;
+}
+
 function bootstrapFromEnv(): void {
   ensureDirsAndConfig();
 
@@ -657,16 +688,32 @@ async function pollTelegramCommands(): Promise<void> {
       tgOffset = Math.max(tgOffset, Number(upd.update_id || 0) + 1);
       const msg = upd.message;
       if (!msg || String(msg.chat?.id ?? "") !== chatId) continue;
-      const cmd = String(msg.text || "").trim().split(/\s+/)[0].toLowerCase();
-      if (cmd === "/status") {
+      const rawText = String(msg.text || "").trim();
+      const parts = rawText.split(/\s+/);
+      const cmd = (parts[0] || "").toLowerCase();
+      if (cmd === "/status" || cmd === "/stats") {
         const st = readJsonSafe<Record<string, unknown>>(STATUS_PATH, {});
         const led = readLedgerSnapshot().stats;
+        const attempted = led.completed + led.reviewing + led.failed + led.rejected;
+        const rate = attempted > 0 ? Math.round(((led.completed + led.reviewing) / attempted) * 100) : 100;
+        const uptimeMin = supervisor.startedAt ? Math.round((Date.now() - supervisor.startedAt) / 60000) : 0;
         await reply(
-          `الحالة: ${supervisor.child ? "يعمل" : "متوقف"}\n` +
+          `الحالة: ${supervisor.child ? "يعمل 24/7" : "متوقف"} (${uptimeMin} د | إعادة: ${supervisor.restarts})\n` +
           `الوضع: ${String(st.state || "-")} (${String(st.reason || "-")})\n` +
           `منفذة: ${led.completed} | مراجعة: ${led.reviewing} | فشل: ${led.failed}\n` +
-          `الأرباح: $${led.earned} (معلّق: $${led.pending})`
+          `نسبة النجاح: ${rate}% | آخر حساب: ${String(st.last_task || "-")}\n` +
+          `الأرباح: $${led.earned.toFixed(4)} (معلّق: $${led.pending.toFixed(4)})`
         );
+      } else if (cmd === "/sessionid") {
+        const val = parts.slice(1).join(" ").trim();
+        if (!val) {
+          await reply("الاستخدام:\n/sessionid ضع_قيمة_الكوكي_هنا");
+        } else if (updateInstagramSessionId(val)) {
+          appendLogLine("telegram: updated instagram sessionid in state/cookies.json");
+          await reply("✅ تم تحديث جلسة إنستجرام (sessionid) وسيلتقطها البوت فوراً.");
+        } else {
+          await reply("⚠️ قيمة sessionid غير صالحة.");
+        }
       } else if (cmd === "/start") {
         const problems = validateConfig(cfg);
         if (problems.length > 0) {
@@ -684,7 +731,15 @@ async function pollTelegramCommands(): Promise<void> {
         setTimeout(() => startSupervisor(wasDry), 2500);
         await reply("جاري إعادة تشغيل دورة المتصفح...");
       } else if (cmd === "/help") {
-        await reply("أوامر التحكم:\n/status - حالة البوت والأرباح\n/start - تشغيل 24/7\n/stop - إيقاف\n/restart - إعادة تشغيل المتصفح");
+        await reply(
+          "أوامر التحكم عن بُعد:\n" +
+          "/status - حالة البوت الآن\n" +
+          "/stats - الإحصائيات ونسبة النجاح\n" +
+          "/sessionid <value> - تجديد جلسة إنستجرام فوراً\n" +
+          "/start - تشغيل 24/7\n" +
+          "/stop - إيقاف\n" +
+          "/restart - إعادة تشغيل المتصفح"
+        );
       }
     }
   } catch {
@@ -697,6 +752,23 @@ setInterval(() => {
   void pollTelegramCommands();
 }, 15_000);
 
+async function notifyTelegramStartup(): Promise<void> {
+  const cfg = getConfigData();
+  const notify = (cfg.notify || {}) as Record<string, unknown>;
+  const token = String(notify.telegram_token || process.env.PRBOT_TELEGRAM_TOKEN || "").trim();
+  const chatId = String(notify.telegram_chat_id || process.env.PRBOT_TELEGRAM_CHAT_ID || "").trim();
+  if (!token || !chatId) return;
+  await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      chat_id: chatId,
+      text: "🚀 PR.SOCIAL Pro يعمل الآن في الخلفية 24/7. أرسل /status للمتابعة أو /help للأوامر.",
+    }),
+    signal: AbortSignal.timeout(8000),
+  }).catch(() => {});
+}
+
 async function startServer() {
   bootstrapFromEnv();
   const savedMeta = loadSupervisorMeta();
@@ -706,6 +778,7 @@ async function startServer() {
     const cfg = getConfigData();
     if (validateConfig(cfg).length === 0) {
       startSupervisor(savedMeta.dryRun);
+      void notifyTelegramStartup();
     } else {
       supervisor.desiredRunning = false;
       saveSupervisorMeta();
@@ -864,35 +937,10 @@ async function startServer() {
       }
 
       if (mode === "sessionid") {
-        const cleanId = cleanToken(sessionid, "sessionid=");
-        if (!cleanId) {
+        if (!updateInstagramSessionId(sessionid || "")) {
           res.status(400).json({ error: "أدخل قيمة sessionid أولاً" });
           return;
         }
-        let existing: Array<Record<string, unknown>> = [];
-        if (fs.existsSync(COOKIES_PATH)) {
-          try {
-            const parsed = JSON.parse(fs.readFileSync(COOKIES_PATH, "utf8"));
-            if (Array.isArray(parsed)) existing = parsed;
-          } catch {
-            existing = [];
-          }
-        }
-        existing = existing.filter(
-          (c) => !(c.name === "sessionid" && String(c.domain || "").includes("instagram"))
-        );
-        const entry = {
-          name: "sessionid",
-          value: cleanId,
-          domain: ".instagram.com",
-          path: "/",
-          httpOnly: true,
-          secure: true,
-          sameSite: "Lax",
-        };
-        existing.push(entry);
-        fs.writeFileSync(COOKIES_PATH, JSON.stringify(existing, null, 2), { mode: 0o600 });
-        fs.writeFileSync(SESSIONID_PATH, JSON.stringify([entry], null, 2), { mode: 0o600 });
         appendLogLine(`dashboard: updated instagram sessionid in state/cookies.json`);
         res.json({ ok: true, cookies: readCookiesSummary() });
         return;

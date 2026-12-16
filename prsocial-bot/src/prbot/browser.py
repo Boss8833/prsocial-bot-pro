@@ -179,6 +179,7 @@ def launch(ctx: Config, profile_dir: str, headless: Optional[bool] = None):
             if any(t in url for t in (
                 "googletagmanager.com", "google-analytics.com", "doubleclick.net",
                 "connect.facebook.net/signals", "facebook.com/tr/",
+                "logging_client_events", "instagram.com/logging/", "sentry.io",
             )):
                 return route.abort()
             if rtype == "image":

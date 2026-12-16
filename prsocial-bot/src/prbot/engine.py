@@ -49,6 +49,9 @@ class Engine:
         self._ig_page = None
         self._follow_times: list[float] = []
         self._ig_streak = 0
+        self._last_reconcile_at = 0.0
+        self._need_cabinet_check = True
+        self._last_mytasks: dict[str, Any] = {}
         # handles of the tasks the platform already holds (running or under
         # review) - they must not be picked from the list again
         self.busy_handles: set[str] = set()
@@ -77,6 +80,21 @@ class Engine:
             return self._ig_page, True
         except Exception:  # noqa: BLE001
             return self.prs.page, False
+
+    def _trim_extra_tabs(self) -> None:
+        """Close any stray popup tabs beyond the PR.SOCIAL main tab and persistent IG tab."""
+        try:
+            keep = {self.prs.page}
+            if self._ig_page is not None:
+                keep.add(self._ig_page)
+            for pg in list(self.context.pages):
+                if pg not in keep:
+                    try:
+                        pg.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_prsocial_task_ui(self) -> bool:
         url = (self.prs.page.url or "").lower()
@@ -789,6 +807,7 @@ class Engine:
         except Exception as exc:  # noqa: BLE001
             log.debug("could not read the reviewed tasks: %s", exc)
             data = {}
+        self._last_mytasks = data or {}
         cards = data.get("cards", [])
         busy = set()
         for card in cards:
@@ -1083,21 +1102,34 @@ class Engine:
                     modal_open = True
 
             if card is None:
-                # 1) money that arrived for a task the platform reviewed
-                try:
-                    paid = self.reconcile_reviews()
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("the review reconciliation failed: %s", exc)
-                    paid = 0
-                if paid:
-                    log.info("engine: %d task(s) were paid by the platform", paid)
+                # 1) Reconcile reviewing tasks + inspect cabinet only when needed (every 4 tasks or after issues)
+                cabinet_due = self._need_cabinet_check or (done % 4 == 0)
+                if cabinet_due:
+                    self._last_mytasks = {}
+                    try:
+                        paid = self.reconcile_reviews()
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug("the review reconciliation failed: %s", exc)
+                        paid = 0
+                    if paid:
+                        log.info("engine: %d task(s) were paid by the platform", paid)
 
-                # 2) a task that is still running blocks the next one
-                try:
-                    pending = self.prs.pending_tasks()
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("could not read the pending tasks: %s", exc)
+                    snap = self._last_mytasks
+                    if not snap:
+                        try:
+                            snap = self.prs.my_tasks()
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("could not read the pending tasks: %s", exc)
+                            snap = {}
+                    cards_mt = snap.get("cards", []) or []
+                    pending = [c for c in cards_mt if c.get("status_key") in ("in_progress", "pending")]
+                    open_tasks = len([c for c in cards_mt if c.get("status_key") in ("in_progress", "review", "pending")])
+                    self._open_tasks = open_tasks
+                    self._need_cabinet_check = False
+                else:
                     pending = []
+                    open_tasks = self._open_tasks
+
                 if pending:
                     names = ", ".join(str(t.get("handle") or "?") for t in pending[:3])
                     if not self.runner.get("confirm_without_instagram", False) and not self.ensure_instagram():
@@ -1115,6 +1147,7 @@ class Engine:
                              len(pending), names)
                     self.write_status("finishing", "%d task(s) not finished yet" % len(pending))
                     self.resume_pending()
+                    self._need_cabinet_check = True
                     self._wait_until(
                         int(self.runner.get("idle_poll_sec", 60)),
                         check=lambda: self._pending_count() == 0,
@@ -1124,16 +1157,7 @@ class Engine:
                     )
                     continue
 
-                # 2b) the platform only lets the account keep a few tasks open
-                #     (running + under review).  When that number is reached it
-                #     refuses every new task with "كل الأماكن محجوزة", so the
-                #     bot waits for the review to be paid instead of hammering
-                try:
-                    open_tasks = self.prs.open_task_count()
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("could not count the open tasks: %s", exc)
-                    open_tasks = 0
-                self._open_tasks = open_tasks
+                # 2b) Soft limit check on open tasks
                 max_open = int(self.runner.get("max_open_tasks", 10) or 0)
                 if max_open and open_tasks >= max_open:
                     log.warning(
@@ -1171,10 +1195,12 @@ class Engine:
                     continue
                 self._ig_notified = False
 
-                # the pending check moved us to /my-tasks, go back to the list
-                if not self._open_tasks_safe():
-                    self._wait_until(60, check=self._open_tasks_safe, state="waiting_platform", reason="reconnecting to pr.social", step=15)
-                    continue
+                # Return to /tasks if cabinet check or IG navigation moved away
+                cur_prs_url = (self.prs.page.url or "").lower()
+                if not (self.prs.base.lower() in cur_prs_url and "/tasks" in cur_prs_url) or cabinet_due:
+                    if not self._open_tasks_safe():
+                        self._wait_until(60, check=self._open_tasks_safe, state="waiting_platform", reason="reconnecting to pr.social", step=15)
+                        continue
 
                 # 4) the limit of the hour comes first: the platform shows the
                 #    countdown next to the tasks, so the bot has to look for it
@@ -1263,6 +1289,7 @@ class Engine:
                     ceiling = float(self.runner.get("idle_max_sec", 180))
                     wait = min(ceiling, poll * min(idle_rounds, 4))
                     log.info("no task available (idle round %d) - checking again in %ds", idle_rounds, wait)
+                    self._need_cabinet_check = True
                     self._wait_until(
                         wait,
                         check=self._tasks_ready,
@@ -1366,6 +1393,22 @@ class Engine:
                 )
                 continue
 
+            if status == "rate_limited":
+                errors = 0
+                cooldown_sec = max(120, int(self.runner.get("ig_rate_limit_cooldown_sec", 900) or 900))
+                log.warning("engine: Instagram rate limit detected, cooling down %ds to protect account", cooldown_sec)
+                self.notifier.send(
+                    "PR.SOCIAL: إنستجرام طلب الانتظار (تقييد مؤقت). البوت سيستريح %d دقيقة لحماية الحساب."
+                    % max(1, round(cooldown_sec / 60))
+                )
+                self._wait_until(
+                    cooldown_sec,
+                    state="cooling_down",
+                    reason="تقييد مؤقت من إنستجرام — استراحة %d دقيقة لحماية الحساب" % max(1, round(cooldown_sec / 60)),
+                    step=30,
+                )
+                continue
+
             if status in ("done", "completed", "reviewing", "error", "failed", "skipped"):
                 handles = [str(h).lower().lstrip("@") for h in (card.get("handles") or [])]
                 self.done_targets.update(handles)
@@ -1398,6 +1441,9 @@ class Engine:
                 errors = 0
             else:
                 errors += 1
+            if status not in ("completed", "done", "reviewing", "dry_run"):
+                self._need_cabinet_check = True
+            self._trim_extra_tabs()
             gc.collect()
             if status == "reviewing":
                 will_stop = (

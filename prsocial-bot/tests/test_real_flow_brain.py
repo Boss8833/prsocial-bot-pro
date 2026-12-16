@@ -220,6 +220,24 @@ class BrainHandler(BaseHTTPRequestHandler):
                 </body></html>"""
             )
 
+        if path == "/ig_rate_limited":
+            return self._send(
+                "<!doctype html><html><body><div>Try Again Later</div><p>We limit how often you can do certain things.</p><button>OK</button></body></html>"
+            )
+
+        if path == "/ig_unavailable":
+            return self._send(
+                "<!doctype html><html><body><h2>Sorry, this page isn't available.</h2><p>The link you followed may be broken.</p></body></html>"
+            )
+
+        if path == "/ig_popup_follow":
+            return self._send(
+                """<!doctype html><html dir="rtl" lang="ar"><body>
+                <div id="cookie-box"><button type="button" onclick="this.parentNode.remove()">Not now</button></div>
+                <button type="button" id="fbtn" onclick="this.innerText='Following'">Follow</button>
+                </body></html>"""
+            )
+
         return self._send("<!doctype html><body>ext</body>")
 
 
@@ -339,6 +357,14 @@ def main() -> int:
         dec = brain_ai.decide_recovery(st_ai, "iliatopuria", goal="verify_task", endpoint_url=base + "/mock-ai")
         os.environ.pop("GEMINI_API_KEY", None)
         check("Case 7 brain_ai returned valid click candidate", dec.get("action") == "click" and bool(dec.get("hit")), dec)
+
+        # Case 8: Smart pick_card picks highest reward & single-step follow tiebreak
+        picked = prs.pick_card([
+            {"id": "1", "network": "instagram", "price": "$0.0020", "handles": ["low_u"], "title": "متابعة على Instagram"},
+            {"id": "2", "network": "instagram", "price": "$0.0065", "handles": ["high_like"], "title": "متابعة وإعجاب على Instagram"},
+            {"id": "3", "network": "instagram", "price": "$0.0065", "handles": ["high_follow"], "title": "متابعة على Instagram"},
+        ])
+        check("Case 8 picks highest reward + single-follow tiebreaker", bool(picked and picked.get("id") == "3"), picked)
     finally:
         context.close()
         pw.stop()
