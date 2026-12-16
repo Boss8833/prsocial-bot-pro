@@ -32,6 +32,16 @@ CREATE TABLE IF NOT EXISTS target_memory (
     cooldown_until REAL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS learned_selectors (
+    pattern_key TEXT PRIMARY KEY,
+    target_site TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    action TEXT NOT NULL,
+    selector TEXT NOT NULL,
+    text_hint TEXT DEFAULT '',
+    hits INTEGER DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 """
 
@@ -178,6 +188,49 @@ class Ledger:
             (now,),
         ).fetchall()
         return {str(r["target"]).lower() for r in rows if r["target"]}
+
+    def remember_selector(
+        self,
+        pattern_key: str,
+        target_site: str,
+        goal: str,
+        action: str,
+        selector: str,
+        text_hint: str = "",
+    ) -> None:
+        if not pattern_key or not selector:
+            return
+        self.conn.execute(
+            "INSERT INTO learned_selectors (pattern_key, target_site, goal, action, selector, text_hint, hits, updated_at)"
+            " VALUES (?,?,?,?,?,?,1,?)"
+            " ON CONFLICT(pattern_key) DO UPDATE SET"
+            " selector=excluded.selector, text_hint=excluded.text_hint,"
+            " hits=learned_selectors.hits + 1, updated_at=excluded.updated_at",
+            (
+                pattern_key[:160],
+                target_site[:32],
+                goal[:64],
+                action[:32],
+                selector[:240],
+                text_hint[:120],
+                utcnow_iso(),
+            ),
+        )
+        self.conn.commit()
+
+    def lookup_selectors(self, target_site: str, goal: str, limit: int = 4) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT pattern_key, action, selector, text_hint, hits FROM learned_selectors"
+            " WHERE target_site=? AND goal=? ORDER BY hits DESC, updated_at DESC LIMIT ?",
+            (target_site[:32], goal[:64], int(limit)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def forget_selector(self, pattern_key: str) -> None:
+        if not pattern_key:
+            return
+        self.conn.execute("DELETE FROM learned_selectors WHERE pattern_key=?", (pattern_key[:160],))
+        self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()

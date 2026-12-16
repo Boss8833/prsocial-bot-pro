@@ -15,6 +15,13 @@ from .locators import click_once, click_safe
 from .util import get_logger
 
 log = get_logger("brain")
+_LEDGER = None
+
+
+def bind_ledger(ledger) -> None:
+    """Attach a Ledger instance so AI recovery can cache and reuse learned selectors."""
+    global _LEDGER
+    _LEDGER = ledger
 
 _JS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "js")
 with open(os.path.join(_JS_DIR, "perceive.js"), "r", encoding="utf-8") as _fh:
@@ -336,13 +343,91 @@ def click_ig_hit(page, hit_id: str, timeout_ms: int = 5000) -> bool:
         return False
 
 
+_JS_SIG = """
+([attr, hitId]) => {
+  const el = document.querySelector(`[${attr}="${hitId}"]`);
+  if (!el) return null;
+  const tag = (el.tagName || 'button').toLowerCase();
+  const id = (el.id || '').trim();
+  const dgo = (el.getAttribute('data-go') || '').trim();
+  const dst = (el.getAttribute('data-st') || '').trim();
+  const aria = (el.getAttribute('aria-label') || '').trim();
+  const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+  let sel = '';
+  if (id && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(id)) sel = '#' + id;
+  else if (dgo) sel = `${tag}[data-go="${dgo.replace(/"/g, '')}"]`;
+  else if (dst) sel = `${tag}[data-st="${dst.replace(/"/g, '')}"]`;
+  else if (aria) sel = `${tag}[aria-label="${aria.replace(/"/g, '')}"]`;
+  return { selector: sel, text: txt };
+}
+"""
+
+
+def _extract_selector_signature(page, attr: str, hit_id: str) -> dict[str, str]:
+    try:
+        res = page.evaluate(_JS_SIG, [attr, hit_id]) or {}
+        return {"selector": str(res.get("selector") or ""), "text": str(res.get("text") or "")}
+    except Exception:  # noqa: BLE001
+        return {"selector": "", "text": ""}
+
+
+def _try_learned_recovery(page, target_site: str, goal: str) -> bool:
+    if _LEDGER is None:
+        return False
+    try:
+        rows = _LEDGER.lookup_selectors(target_site, goal)
+    except Exception:  # noqa: BLE001
+        return False
+    for row in rows:
+        sel = row.get("selector") or ""
+        hint = row.get("text_hint") or ""
+        loc = None
+        try:
+            if sel:
+                cand = page.locator(sel).locator("visible=true").first
+                if cand.count():
+                    loc = cand
+            if loc is None and hint and len(hint) >= 2:
+                cand = page.locator("button, a[role='button'], [role='button']").filter(has_text=hint[:40]).locator("visible=true").first
+                if cand.count():
+                    loc = cand
+            if loc is not None and click_safe(loc, timeout_ms=4000):
+                log.info("brain: self-healed via cached selector (%s -> %s)", goal, sel or hint[:30])
+                _LEDGER.remember_selector(
+                    row["pattern_key"], target_site, goal, "click", sel or f"text:{hint[:40]}", hint
+                )
+                page.wait_for_timeout(800)
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def _save_learned(target_site: str, goal: str, sig: dict[str, str]) -> None:
+    if _LEDGER is None:
+        return
+    sel = (sig.get("selector") or "").strip()
+    txt = (sig.get("text") or "").strip()
+    spec = sel or (f"text:{txt[:40]}" if txt else "")
+    if not spec:
+        return
+    key = f"{target_site}:{goal}:{spec}"
+    try:
+        _LEDGER.remember_selector(key, target_site, goal, "click", spec, txt)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def recover_with_ai(
     page,
     target: str,
     goal: str = "verify_task",
     sequence: list[str] | None = None,
 ) -> bool:
-    """Optional Gemini fallback: ask Gemini what single safe click/navigation to try on an unfamiliar screen."""
+    """Self-healing recovery: try learned selectors first, then ask Gemini once and cache the winner."""
+    if _try_learned_recovery(page, "prsocial", goal):
+        return True
+
     from . import brain_ai
 
     if not brain_ai.available():
@@ -353,8 +438,10 @@ def recover_with_ai(
         return False
     act = decision.get("action")
     if act == "click" and decision.get("hit"):
+        sig = _extract_selector_signature(page, "data-prbot-hit", decision["hit"])
         if click_hit(page, decision["hit"]):
-            page.wait_for_timeout(1400)
+            _save_learned("prsocial", goal, sig)
+            page.wait_for_timeout(900)
             return True
     elif act == "open_tasks":
         try:
@@ -362,7 +449,7 @@ def recover_with_ai(
             base = url.split("/tasks")[0].split("/my-tasks")[0].rstrip("/")
             if base.startswith("http"):
                 page.goto(base + "/tasks", wait_until="domcontentloaded")
-                page.wait_for_timeout(1200)
+                page.wait_for_timeout(800)
                 return True
         except Exception:  # noqa: BLE001
             return False
@@ -372,21 +459,21 @@ def recover_with_ai(
             base = url.split("/tasks")[0].split("/my-tasks")[0].rstrip("/")
             if base.startswith("http"):
                 page.goto(base + "/my-tasks", wait_until="domcontentloaded")
-                page.wait_for_timeout(1200)
+                page.wait_for_timeout(800)
                 return True
         except Exception:  # noqa: BLE001
             return False
     elif act == "reload":
         try:
             page.reload(wait_until="domcontentloaded")
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(1000)
             return True
         except Exception:  # noqa: BLE001
             return False
     elif act == "back":
         try:
             page.go_back(wait_until="domcontentloaded")
-            page.wait_for_timeout(1200)
+            page.wait_for_timeout(800)
             return True
         except Exception:  # noqa: BLE001
             return False
@@ -394,7 +481,10 @@ def recover_with_ai(
 
 
 def recover_ig_with_ai(page, username: str) -> bool:
-    """Optional Gemini fallback for unfamiliar Instagram dialogs or overlays."""
+    """Self-healing Instagram overlay/button recovery with learned selector caching."""
+    if _try_learned_recovery(page, "instagram", "ig_overlay_or_follow"):
+        return True
+
     from . import brain_ai
 
     if not brain_ai.available():
@@ -405,13 +495,15 @@ def recover_ig_with_ai(page, username: str) -> bool:
         return False
     act = decision.get("action")
     if act == "click" and decision.get("hit"):
+        sig = _extract_selector_signature(page, "data-prbot-ighit", decision["hit"])
         if click_ig_hit(page, decision["hit"], timeout_ms=5000):
-            page.wait_for_timeout(1200)
+            _save_learned("instagram", "ig_overlay_or_follow", sig)
+            page.wait_for_timeout(900)
             return True
     elif act == "reload":
         try:
             page.reload(wait_until="domcontentloaded")
-            page.wait_for_timeout(1400)
+            page.wait_for_timeout(1000)
             return True
         except Exception:  # noqa: BLE001
             return False

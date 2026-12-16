@@ -176,12 +176,15 @@ def launch(ctx: Config, profile_dir: str, headless: Optional[bool] = None):
             req = route.request
             rtype = req.resource_type
             url = (req.url or "").lower()
-            if rtype in ("media", "font"):
+            if rtype in ("media", "font", "texttrack", "manifest"):
                 return route.abort()
             if any(t in url for t in (
                 "googletagmanager.com", "google-analytics.com", "doubleclick.net",
                 "connect.facebook.net/signals", "facebook.com/tr/",
                 "logging_client_events", "instagram.com/logging/", "sentry.io",
+                "graph.instagram.com/logging", "/ajax/bz", "/falco",
+                "reels_tray", "feed/reels_media", "/qp/batch_fetch",
+                "/fxcal/", "/direct_v2/", "/api/v1/stories/",
             )):
                 return route.abort()
             if rtype == "image":

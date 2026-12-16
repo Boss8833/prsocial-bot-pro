@@ -517,17 +517,77 @@ class PRSocial:
         self.wait_until_settled(timeout_sec=5.0, require_content=True)
         return True
 
-    def my_tasks(self) -> dict[str, Any]:
-        """Structured snapshot of the task cards shown on /my-tasks.
+    def my_tasks_fast(self) -> Optional[dict[str, Any]]:
+        """Try reading the user's cabinet via context HTTP cookies without navigating the browser away from /tasks."""
+        req = getattr(self.page.context, "request", None)
+        if req is None:
+            return None
+        for endpoint in ("/api/my-tasks", "/api/tasks/my", "/api/user/tasks"):
+            try:
+                resp = req.get(self.base + endpoint, timeout=4000)
+                if not resp.ok:
+                    continue
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "json" not in ctype:
+                    continue
+                payload = resp.json()
+                raw_list = None
+                if isinstance(payload, list):
+                    raw_list = payload
+                elif isinstance(payload, dict):
+                    for key in ("cards", "tasks", "items", "data"):
+                        if isinstance(payload.get(key), list):
+                            raw_list = payload[key]
+                            break
+                if raw_list is None:
+                    continue
+                cards = []
+                counters = {"total": len(raw_list), "in_progress": 0, "review": 0, "paid": 0}
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        continue
+                    handle = str(item.get("handle") or item.get("target") or item.get("target_username") or item.get("username") or "").lstrip("@")
+                    raw_st = str(item.get("status_key") or item.get("status") or "").lower()
+                    if any(w in raw_st for w in ("paid", "approved", "completed", "done", "تم الدفع")):
+                        sk = "paid"
+                        counters["paid"] += 1
+                    elif any(w in raw_st for w in ("reject", "رفض")):
+                        sk = "rejected"
+                    elif any(w in raw_st for w in ("review", "pending_review", "مراجع")):
+                        sk = "review"
+                        counters["review"] += 1
+                    elif any(w in raw_st for w in ("progress", "pending", "active", "قيد التنفيذ")):
+                        sk = "in_progress"
+                        counters["in_progress"] += 1
+                    else:
+                        sk = raw_st or "unknown"
+                    cards.append({
+                        "handle": handle,
+                        "status_key": sk,
+                        "status": str(item.get("status") or sk),
+                        "reward": float(item.get("reward") or item.get("price") or 0.0),
+                        "type": str(item.get("type") or item.get("title") or ""),
+                        "follow_url": str(item.get("follow_url") or item.get("url") or ""),
+                        "post_url": str(item.get("post_url") or ""),
+                    })
+                log.info("pr.social: fast HTTP cabinet read (%s -> %d items)", endpoint, len(cards))
+                return {"cards": cards, "counters": counters, "_source": "http"}
+            except Exception:  # noqa: BLE001
+                continue
+        return None
 
-        The cards only exist on that page, so the page is opened first when
-        the bot is somewhere else - otherwise the check for a task that is
-        still running would look at the task list and find nothing.
-        """
+    def my_tasks(self, fast_http: bool = False) -> dict[str, Any]:
+        """Structured snapshot of the task cards shown on /my-tasks (via HTTP first when fast_http=True)."""
+        if fast_http:
+            fast = self.my_tasks_fast()
+            if fast is not None:
+                return fast
         try:
             if "/my-tasks" not in self.page.url:
                 self.open_my_tasks()
-            return self.page.evaluate(JS_MY_TASKS) or {}
+            res = self.page.evaluate(JS_MY_TASKS) or {}
+            res["_source"] = "dom"
+            return res
         except Exception as exc:  # noqa: BLE001
             log.debug("my-tasks parse failed: %s", exc)
             return {}

@@ -55,6 +55,7 @@ class Engine:
         # handles of the tasks the platform already holds (running or under
         # review) - they must not be picked from the list again
         self.busy_handles: set[str] = set()
+        brain.bind_ledger(ledger)
         for row in ledger.recent(500):
             if row.get("status") == "completed" and row.get("target"):
                 self.done_targets.add(str(row["target"]).lower().lstrip("@"))
@@ -625,6 +626,7 @@ class Engine:
                         break
                     time.sleep(0.4)
                 if task_started:
+                    self._refused = False
                     break
 
                 hold = self.prs.follow_review_hold()
@@ -644,11 +646,12 @@ class Engine:
                     ):
                         steps = self.prs.read_steps(card.get("id", ""))
                         if steps.get("follow_url") or steps.get("post_url") or steps.get("has_ig_link") or self.prs.has_confirm_button():
+                            self._refused = False
                             break
                 log.warning("task %s was refused: %s", picked, reason)
-                self._refused = True
                 if attempt >= max_refusals or not self.prs.next_task():
                     log.warning("no other task to try - skipping %s", picked)
+                    self._refused = True
                     self.ledger.record(
                         "skipped", network="instagram", action="follow+like", target=picked,
                         reward=0.0, detail=reason[:200],
@@ -664,6 +667,7 @@ class Engine:
                 next_target = str(steps.get("target") or "").lstrip("@")
                 if not next_target or next_target.lower() == picked.lower():
                     log.warning("the next task could not be read - skipping %s", picked)
+                    self._refused = True
                     self.ledger.record(
                         "skipped", network="instagram", action="follow+like", target=picked,
                         reward=0.0, detail=reason[:200],
@@ -675,6 +679,7 @@ class Engine:
                     except Exception:  # noqa: BLE001
                         pass
                     return "skipped"
+                self._refused = False
                 picked = next_target
                 log.info("trying the next task: %s", picked)
             reward = float(steps.get("reward") or 0.0) or price_of(card.get("price", ""))
@@ -841,7 +846,7 @@ class Engine:
             return "error"
 
     # ------------------------------------------------------------------ resume
-    def reconcile_reviews(self) -> int:
+    def reconcile_reviews(self, fast_http: bool = True) -> int:
         """Match the tasks the platform reviewed with the ledger.
 
         pr.social pays a reviewed task later, so the row the bot wrote when
@@ -851,7 +856,7 @@ class Engine:
         rows = self.ledger.rows_by_status("reviewing") + self.ledger.rows_by_status("failed")
         rows.sort(key=lambda r: int(r.get("id") or 0))
         try:
-            data = self.prs.my_tasks()
+            data = self.prs.my_tasks(fast_http=fast_http)
         except Exception as exc:  # noqa: BLE001
             log.debug("could not read the reviewed tasks: %s", exc)
             data = {}
@@ -1150,12 +1155,35 @@ class Engine:
                     modal_open = True
 
             if card is None:
+                # 0) If /tasks already displays an active 'مواصلة' task banner, resume it immediately
+                cur_prs_url = (self.prs.page.url or "").lower()
+                if self.prs.base.lower() in cur_prs_url and "/tasks" in cur_prs_url:
+                    st_banner = self.prs.perceive("")
+                    cnt_now = st_banner.get("continue_buttons") or []
+                    if cnt_now and brain.click_hit(self.prs.page, cnt_now[0].get("hit", "")):
+                        self.prs.page.wait_for_timeout(600)
+                        c_after = brain.wait_settled(self.prs.page, "", timeout_sec=3.5, require_content=False)
+                        c_modal = c_after.get("modal") or {}
+                        if c_modal.get("open") and self.ensure_instagram():
+                            c_steps = self.prs.read_steps()
+                            c_handle = str(c_steps.get("target") or c_modal.get("handle") or "").lstrip("@")
+                            c_reward = float(c_steps.get("reward") or 0.0)
+                            card = {
+                                "id": "",
+                                "handles": [c_handle] if c_handle else [""],
+                                "price": "$%s" % c_reward,
+                                "network": "instagram",
+                            }
+                            modal_open = True
+
+            if card is None:
                 # 1) Reconcile reviewing tasks + inspect cabinet once per cycle (every 12 tasks or after issues)
                 cabinet_due = self._need_cabinet_check or (done > 0 and done % 12 == 0)
+                used_http_cabinet = False
                 if cabinet_due:
                     self._last_mytasks = {}
                     try:
-                        paid = self.reconcile_reviews()
+                        paid = self.reconcile_reviews(fast_http=True)
                     except Exception as exc:  # noqa: BLE001
                         log.debug("the review reconciliation failed: %s", exc)
                         paid = 0
@@ -1165,10 +1193,11 @@ class Engine:
                     snap = self._last_mytasks
                     if not snap:
                         try:
-                            snap = self.prs.my_tasks()
+                            snap = self.prs.my_tasks(fast_http=True)
                         except Exception as exc:  # noqa: BLE001
                             log.warning("could not read the pending tasks: %s", exc)
                             snap = {}
+                    used_http_cabinet = snap.get("_source") == "http"
                     cards_mt = snap.get("cards", []) or []
                     pending = [c for c in cards_mt if c.get("status_key") in ("in_progress", "pending")]
                     open_tasks = len([c for c in cards_mt if c.get("status_key") in ("in_progress", "review", "pending")])
@@ -1243,9 +1272,10 @@ class Engine:
                     continue
                 self._ig_notified = False
 
-                # Return to /tasks if cabinet check or IG navigation moved away
+                # Return to /tasks only if cabinet check navigated away or we aren't on /tasks
                 cur_prs_url = (self.prs.page.url or "").lower()
-                if not (self.prs.base.lower() in cur_prs_url and "/tasks" in cur_prs_url) or cabinet_due:
+                on_tasks = self.prs.base.lower() in cur_prs_url and "/tasks" in cur_prs_url
+                if not on_tasks or (cabinet_due and not used_http_cabinet):
                     if not self._open_tasks_safe():
                         self._wait_until(60, check=self._open_tasks_safe, state="waiting_platform", reason="reconnecting to pr.social", step=15)
                         continue
@@ -1423,22 +1453,6 @@ class Engine:
                     step=45,
                 )
                 log.info("engine: follow review check finished, resuming tasks")
-                continue
-
-            if status == "rate_limited":
-                errors = 0
-                cooldown_sec = max(120, int(self.runner.get("ig_rate_limit_cooldown_sec", 900) or 900))
-                log.warning("engine: Instagram rate limit detected, cooling down %ds to protect account", cooldown_sec)
-                self.notifier.send(
-                    "PR.SOCIAL: إنستجرام طلب الانتظار (تقييد مؤقت). البوت سيستريح %d دقيقة لحماية الحساب."
-                    % max(1, round(cooldown_sec / 60))
-                )
-                self._wait_until(
-                    cooldown_sec,
-                    state="cooling_down",
-                    reason="تقييد مؤقت من إنستجرام — استراحة %d دقيقة لحماية الحساب" % max(1, round(cooldown_sec / 60)),
-                    step=30,
-                )
                 continue
 
             if status == "rate_limited":
