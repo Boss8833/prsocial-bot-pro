@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 from . import brain
 from .auth import login_instagram
-from .instagram import follow, like_post
+from .instagram import follow, last_issue as ig_last_issue, like_post
 from .ledger import Ledger
 from .locators import Spec, click_safe, find_first
 from .notify import Notifier
@@ -41,10 +41,14 @@ class Engine:
         self._open_tasks = 0
         self._last_target = ""
         self.state = "starting"
+        self.reason = ""
         self._refused = False
         self._fast_next_modal: Optional[dict[str, Any]] = None
         self._last_diagnosis = ""
         self._last_diagnosis_at = 0.0
+        self._ig_page = None
+        self._follow_times: list[float] = []
+        self._ig_streak = 0
         # handles of the tasks the platform already holds (running or under
         # review) - they must not be picked from the list again
         self.busy_handles: set[str] = set()
@@ -57,6 +61,22 @@ class Engine:
         page = self.context.new_page()
         page.set_default_timeout(30000)
         return page
+
+    def _get_ig_tab(self):
+        """Return a single persistent Instagram tab so pr.social stays live in self.prs.page."""
+        single_tab = bool(self.ctx.get("browser.single_tab", False))
+        if single_tab:
+            return self.prs.page, False
+        try:
+            if self._ig_page is not None and not self._ig_page.is_closed():
+                return self._ig_page, True
+        except Exception:  # noqa: BLE001
+            self._ig_page = None
+        try:
+            self._ig_page = self._new_tab()
+            return self._ig_page, True
+        except Exception:  # noqa: BLE001
+            return self.prs.page, False
 
     def _on_prsocial_task_ui(self) -> bool:
         url = (self.prs.page.url or "").lower()
@@ -234,8 +254,38 @@ class Engine:
             log.debug("like from profile failed: %s", exc)
             return False
 
+    def _pace_instagram(self) -> None:
+        """Enforce max_follows_per_hour and periodic human micro-breaks."""
+        now = time.time()
+        self._follow_times = [t for t in self._follow_times if now - t < 3600]
+        max_ph = int(self.ctx.get("instagram.max_follows_per_hour", 60) or 0)
+        if max_ph > 0 and len(self._follow_times) >= max_ph:
+            oldest = self._follow_times[0]
+            wait_s = max(15.0, min(1800.0, 3605.0 - (now - oldest)))
+            log.info("engine: reached %d IG actions/hour, cooling down %.0fs", max_ph, wait_s)
+            self._wait_until(
+                wait_s,
+                state="cooling_down",
+                reason="تهدئة تلقائية لحماية حساب إنستجرام (الحد الساعي للمتابعات)",
+                step=15,
+            )
+            now = time.time()
+            self._follow_times = [t for t in self._follow_times if now - t < 3600]
+
+        break_every = int(self.runner.get("ig_break_every", 15) or 0)
+        if break_every > 0 and self._ig_streak > 0 and self._ig_streak % break_every == 0:
+            break_sec = float(self.runner.get("ig_break_sec", 45) or 45)
+            if break_sec > 0:
+                log.info("engine: human micro-break %.0fs after %d IG actions", break_sec, self._ig_streak)
+                self._wait_until(
+                    break_sec,
+                    state="working",
+                    reason="استراحة قصيرة لحماية حساب إنستجرام قبل المتابعة",
+                    step=10,
+                )
+
     def _instagram_action(self, task_type: str, follow_url: str, post_url: str, text: str = "") -> bool:
-        """Perform the action the task really asks for using single-tab when low_memory is enabled."""
+        """Perform the action the task really asks for on the persistent Instagram tab."""
         timeout = int(self.runner.get("action_timeout_sec", 45))
         kind = (task_type or "").strip()
         blob = "%s %s" % (kind, text or "")
@@ -245,43 +295,50 @@ class Engine:
         if not wants_like and post_url and not follow_url:
             wants_like = True
         log.info("instagram: plan follow=%s like=%s", wants_follow, wants_like)
+        self._pace_instagram()
         ok = True
-        single_tab = bool(self.ctx.get("browser.single_tab", self.ctx.get("browser.low_memory", True)))
-        tab = self.prs.page if single_tab else self._new_tab()
+        tab, is_dual = self._get_ig_tab()
+        if is_dual:
+            try:
+                tab.bring_to_front()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             if wants_follow:
                 log.info("instagram: follow step for %s", follow_url)
                 ok = follow(tab, follow_url, self.ig_base, timeout_sec=timeout)
-                if not ok:
+                if ok:
+                    self._follow_times.append(time.time())
+                    self._ig_streak += 1
+                else:
                     log.warning("follow step did not confirm for %s", follow_url)
-                if wants_like:
-                    time.sleep(1.2)
-            if wants_like and post_url:
+                if wants_like and ok:
+                    time.sleep(1.0)
+            if ok and wants_like and post_url:
                 log.info("instagram: like step for %s", post_url)
                 ok = like_post(tab, post_url, timeout_sec=timeout) and ok
-            elif wants_like and follow_url:
+            elif ok and wants_like and follow_url:
                 ok = self._like_from_profile(tab, follow_url) and ok
-            elif wants_follow and self.runner.get("like_after_follow"):
+            elif ok and wants_follow and self.runner.get("like_after_follow"):
                 self._like_from_profile(tab, follow_url)
         finally:
-            if not single_tab:
+            if is_dual:
                 try:
-                    tab.close()
+                    self.prs.page.bring_to_front()
                 except Exception:  # noqa: BLE001
                     pass
         return ok
 
     def ensure_instagram(self) -> bool:
-        """Make sure the Instagram session is live, using single-tab when low_memory is enabled."""
+        """Make sure the Instagram session is live, using the persistent Instagram tab."""
         if self._ig_ready:
             return True
-        single_tab = bool(self.ctx.get("browser.single_tab", self.ctx.get("browser.low_memory", True)))
-        tab = self.prs.page if single_tab else self._new_tab()
+        tab, is_dual = self._get_ig_tab()
         try:
             from .auth import _instagram_logged_in
 
             tab.goto(self.ig_base + "/", wait_until="domcontentloaded")
-            tab.wait_for_timeout(2000)
+            tab.wait_for_timeout(1800)
             if _instagram_logged_in(tab, timeout_sec=15):
                 self._ig_ready = True
                 self.ig_error = ""
@@ -298,7 +355,7 @@ class Engine:
                     continue
                 try:
                     tab.goto(self.ig_base + "/", wait_until="domcontentloaded")
-                    tab.wait_for_timeout(2500)
+                    tab.wait_for_timeout(2200)
                     if _instagram_logged_in(tab, timeout_sec=20):
                         log.info("instagram: %s brought the session back", source)
                         self._ig_ready = True
@@ -318,16 +375,16 @@ class Engine:
         except Exception as exc:  # noqa: BLE001
             log.warning("instagram session check failed: %s", exc)
             self.ig_error = str(exc)
-            if single_tab:
+            if not is_dual:
                 try:
                     tab.wait_for_timeout(600)
                 except Exception:  # noqa: BLE001
                     pass
             return False
         finally:
-            if not single_tab:
+            if is_dual:
                 try:
-                    tab.close()
+                    self.prs.page.bring_to_front()
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -602,13 +659,20 @@ class Engine:
             if not follow_url and not post_url and target:
                 follow_url = "%s/%s/" % (self.ig_base, target)
 
+            self.write_status("working", "جاري تنفيذ المهمة @%s على إنستجرام" % (target or "?"))
             action_ok = self._instagram_action(
                 steps.get("type", ""), follow_url, post_url, steps.get("text", "")
             )
 
             if not action_ok:
-                log.warning("task %s: Instagram action not confirmed - NOT pressing verify, cancelling task", target)
-                self._ig_ready = False
+                issue = ig_last_issue()
+                log.warning("task %s: Instagram action not confirmed (%s) - NOT pressing verify, cancelling task", target, issue or "unknown")
+                if issue in ("login", "challenge", ""):
+                    self._ig_ready = False
+                if issue == "unavailable":
+                    self.ledger.remember_failure(target, "unavailable profile", hard=True)
+                elif issue in ("not_found", "not_confirmed"):
+                    self.ledger.remember_failure(target, issue, hard=False)
                 if not self._on_prsocial_task_ui():
                     try:
                         self.prs.open_my_tasks()
@@ -622,7 +686,7 @@ class Engine:
                     pass
                 self.ledger.record(
                     "failed", network="instagram", action="follow+like", target=target,
-                    reward=0.0, detail="instagram action not confirmed (verify skipped)",
+                    reward=0.0, detail="instagram action failed (%s, verify skipped)" % (issue or "not confirmed"),
                     duration_sec=time.time() - started,
                 )
                 self.prs.close_modal()
@@ -630,8 +694,9 @@ class Engine:
                     self.prs.open_tasks()
                 except Exception:  # noqa: BLE001
                     pass
-                return "failed"
+                return "rate_limited" if issue == "rate_limited" else "failed"
 
+            self.write_status("working", "تم تنفيذ المتابعة لـ @%s — جاري التحقق على PR.SOCIAL" % (target or "?"))
             confirm_res = self.prs.return_and_confirm(
                 target=target, card_id=card.get("id", ""), check_tasks_first=True
             )
@@ -648,6 +713,7 @@ class Engine:
             elif c_status != "confirmed":
                 summary = (confirm_res.get("state") or {}).get("summary", "")
                 log.warning("task %s: verify button not found (%s)", target, summary)
+                self.ledger.remember_failure(target, "verify_not_found: " + summary, hard=False)
                 self.ledger.record(
                     "failed", network="instagram", action="follow+like", target=target,
                     reward=0.0, detail=("verify button not found: " + summary)[:300],
@@ -667,25 +733,27 @@ class Engine:
                 status = self.wait_outcome(target, int(self.runner.get("verify_timeout_sec", 240)))
 
             if status == "done":
+                self.ledger.remember_success(target)
                 self.ledger.record(
                     "completed", network="instagram", action="follow+like", target=target,
                     account="", reward=reward, detail=steps.get("text", "")[:400],
                     duration_sec=time.time() - started, raw={"card": card},
                 )
             elif status == "reviewing":
-                # the platform is reviewing the task: the work is done and the
-                # money comes with the verdict, so the row is reconciled later
+                self.ledger.remember_success(target)
                 self.ledger.record(
                     "reviewing", network="instagram", action="follow+like", target=target,
                     account="", reward=reward, detail="submitted, the platform is reviewing it",
                     duration_sec=time.time() - started, raw={"card": card},
                 )
             elif status == "broken_link":
+                self.ledger.remember_failure(target, "broken_link", hard=True)
                 self.prs.report_broken()
                 self.ledger.record("failed", network="instagram", action="follow+like", target=target,
                                    reward=0.0, detail="broken link reported",
                                    duration_sec=time.time() - started)
             else:
+                self.ledger.remember_failure(target, status, hard=(status == "rejected"))
                 self.ledger.record("failed", network="instagram", action="follow+like", target=target,
                                    reward=0.0, detail="verification %s" % status,
                                    duration_sec=time.time() - started)
@@ -1164,9 +1232,9 @@ class Engine:
 
                 if card is None:
                     cards = self.prs.list_cards()
+                    skip_set = self.done_targets | self.busy_handles | self.ledger.suppressed_targets()
                     card = self.prs.pick_card(
-                        cards, min_reward, self.runner.get("networks"),
-                        self.done_targets | self.busy_handles,
+                        cards, min_reward, self.runner.get("networks"), skip_set,
                     )
                 if card is None:
                     # 1) the account is restricted? wait for the platform
@@ -1282,6 +1350,22 @@ class Engine:
                 log.info("engine: follow review check finished, resuming tasks")
                 continue
 
+            if status == "rate_limited":
+                errors = 0
+                cooldown_sec = max(120, int(self.runner.get("ig_rate_limit_cooldown_sec", 900) or 900))
+                log.warning("engine: Instagram rate limit detected, cooling down %ds to protect account", cooldown_sec)
+                self.notifier.send(
+                    "PR.SOCIAL: إنستجرام طلب الانتظار (تقييد مؤقت). البوت سيستريح %d دقيقة لحماية الحساب."
+                    % max(1, round(cooldown_sec / 60))
+                )
+                self._wait_until(
+                    cooldown_sec,
+                    state="cooling_down",
+                    reason="تقييد مؤقت من إنستجرام — استراحة %d دقيقة لحماية الحساب" % max(1, round(cooldown_sec / 60)),
+                    step=30,
+                )
+                continue
+
             if status in ("done", "completed", "reviewing", "error", "failed", "skipped"):
                 handles = [str(h).lower().lstrip("@") for h in (card.get("handles") or [])]
                 self.done_targets.update(handles)
@@ -1329,7 +1413,8 @@ class Engine:
                         nxt_steps = self.prs.read_steps()
                         nxt_handle = str(nxt_steps.get("target") or nxt_modal.get("handle") or "").lstrip("@")
                         nxt_reward = float(nxt_steps.get("reward") or 0.0)
-                        if nxt_handle and nxt_handle.lower() not in (self.done_targets | self.busy_handles) and nxt_reward >= min_reward:
+                        skip_set = self.done_targets | self.busy_handles | self.ledger.suppressed_targets()
+                        if nxt_handle and nxt_handle.lower() not in skip_set and nxt_reward >= min_reward:
                             self._fast_next_modal = {
                                 "id": "",
                                 "handles": [nxt_handle],
@@ -1363,4 +1448,10 @@ class Engine:
             self.write_status(self.state, self.reason or self.stop_reason or "the window ended")
         else:
             self.write_status("finished", self.stop_reason or "the window ended")
+        try:
+            if self._ig_page is not None and not self._ig_page.is_closed():
+                self._ig_page.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self._ig_page = None
         return stats

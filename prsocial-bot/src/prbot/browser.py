@@ -149,7 +149,7 @@ def launch(ctx: Config, profile_dir: str, headless: Optional[bool] = None):
         "--disable-renderer-backgrounding",
         "--password-store=basic",
     ]
-    if low_mem and headless:
+    if low_mem and headless and bool(bcfg.get("single_tab", False)):
         args.extend(["--no-zygote", "--single-process"])
     log.info("launching chromium (headless=%s low_mem=%s) profile=%s", headless, low_mem, profile_dir)
     _clear_stale_lock(profile_dir)
@@ -175,6 +175,11 @@ def launch(ctx: Config, profile_dir: str, headless: Optional[bool] = None):
             rtype = req.resource_type
             url = (req.url or "").lower()
             if rtype in ("media", "font"):
+                return route.abort()
+            if any(t in url for t in (
+                "googletagmanager.com", "google-analytics.com", "doubleclick.net",
+                "connect.facebook.net/signals", "facebook.com/tr/",
+            )):
                 return route.abort()
             if rtype == "image":
                 # Keep images only on login / Cloudflare Turnstile pages

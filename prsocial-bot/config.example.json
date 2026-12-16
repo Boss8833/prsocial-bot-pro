@@ -2,6 +2,8 @@
   "state_dir": "./state",
   "browser": {
     "headless": true,
+    "low_memory": true,
+    "single_tab": false,
     "executable_path": "",
     "proxy": "",
     "user_agent": "",
@@ -9,8 +11,8 @@
     "timezone": "Africa/Cairo",
     "slow_mo_ms": 0,
     "viewport": {
-      "width": 1280,
-      "height": 900
+      "width": 960,
+      "height": 720
     },
     "cookies_files": [],
     "seed_mode": "missing_only"
@@ -50,6 +52,9 @@
     "restricted_poll_sec": 120,
     "review_grace_sec": 2,
     "ig_retry_sec": 30,
+    "ig_break_every": 15,
+    "ig_break_sec": 45,
+    "ig_rate_limit_cooldown_sec": 900,
     "confirm_without_instagram": false,
     "status_file": "status.json",
     "lock_wait_sec": 0,

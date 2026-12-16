@@ -18,5 +18,15 @@ services:
         sync: false
       - key: PRBOT_IG_PASSWORD
         sync: false
+      - key: PRBOT_CYCLE_TASKS
+        value: "25"
       - key: PRBOT_PROXY
+        sync: false
+      - key: PRBOT_TELEGRAM_TOKEN
+        sync: false
+      - key: PRBOT_TELEGRAM_CHAT_ID
+        sync: false
+      - key: PRBOT_KEEPALIVE_URL
+        sync: false
+      - key: GEMINI_API_KEY
         sync: false

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Play, Square, RefreshCw, KeyRound, ShieldAlert, ArrowLeft } from "lucide-react";
+import { Play, Square, RefreshCw, KeyRound, ShieldAlert, ArrowLeft, Copy, Check } from "lucide-react";
 import type { OverviewResponse } from "../types";
 
 interface Props {
@@ -51,6 +51,9 @@ export function OperationsView({
   const [search, setSearch] = useState("");
   const [sessionId, setSessionId] = useState("");
   const [twoFaCode, setTwoFaCode] = useState("");
+  const [copiedHealth, setCopiedHealth] = useState(false);
+
+  const healthUrl = typeof window !== "undefined" ? `${window.location.origin}/api/health` : "/api/health";
 
   const { supervisor, status, ledger, configProblems, cookies, logs } = data;
   const stats = ledger.stats;
@@ -214,6 +217,27 @@ export function OperationsView({
             </div>
             <div className="bg-slate-50 border border-slate-200 rounded-md px-3 py-2.5 text-slate-700 font-mono-tabular text-xs break-words">
               {status?.reason || (supervisor.running ? "البوت قيد التنفيذ والمراقبة..." : "البوت متوقف حالياً. اضغط «تشغيل مستمر (24/7)» لبدء العمل.")}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-500">
+              <span>لضمان عدم توقف Render عند إغلاق الهاتف، اضبط فحص كل 5 دقائق على هذا الرابط:</span>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <code dir="ltr" className="px-2 py-0.5 bg-slate-100 border border-slate-200 rounded text-slate-700 font-mono-tabular truncate max-w-[260px]">
+                  {healthUrl}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(healthUrl);
+                    setCopiedHealth(true);
+                    setTimeout(() => setCopiedHealth(false), 1800);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 border border-slate-200 rounded hover:bg-slate-100 text-slate-700 shrink-0"
+                  title="نسخ رابط الاستيقاظ التلقائي"
+                >
+                  {copiedHealth ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedHealth ? "تم النسخ" : "نسخ"}</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

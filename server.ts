@@ -79,12 +79,15 @@ function bootstrapFromEnv(): void {
   const envIgTotp = String(process.env.PRBOT_IG_TOTP_SECRET || "").trim();
   const envPrUser = String(process.env.PRBOT_PR_USERNAME || "").trim();
   const envPrPass = String(process.env.PRBOT_PR_PASSWORD || "").trim();
+  const envTgToken = String(process.env.PRBOT_TELEGRAM_TOKEN || "").trim();
+  const envTgChatId = String(process.env.PRBOT_TELEGRAM_CHAT_ID || "").trim();
 
-  if (envProxy || envIgUser || envIgPass || envIgTotp || envPrUser || envPrPass) {
+  if (envProxy || envIgUser || envIgPass || envIgTotp || envPrUser || envPrPass || envTgToken || envTgChatId) {
     const cfg = getConfigData();
     const browser = (cfg.browser || {}) as Record<string, unknown>;
     const ig = (cfg.instagram || {}) as Record<string, unknown>;
     const pr = (cfg.prsocial || {}) as Record<string, unknown>;
+    const notify = (cfg.notify || {}) as Record<string, unknown>;
     const patch: Record<string, unknown> = {};
 
     if (envProxy && !String(browser.proxy || "").trim()) {
@@ -100,6 +103,11 @@ function bootstrapFromEnv(): void {
     if (envPrUser && !String(pr.username || "").trim()) prPatch.username = envPrUser;
     if (envPrPass && !String(pr.password || "").trim()) prPatch.password = envPrPass;
     if (Object.keys(prPatch).length > 0) patch.prsocial = prPatch;
+
+    const tgPatch: Record<string, unknown> = {};
+    if (envTgToken && !String(notify.telegram_token || "").trim()) tgPatch.telegram_token = envTgToken;
+    if (envTgChatId && !String(notify.telegram_chat_id || "").trim()) tgPatch.telegram_chat_id = envTgChatId;
+    if (Object.keys(tgPatch).length > 0) patch.notify = tgPatch;
 
     if (Object.keys(patch).length > 0) {
       const merged = deepMerge(cfg, patch);
@@ -447,6 +455,8 @@ function spawnBotCycle(): void {
   ensureDirsAndConfig();
   clearStaleBrowserLock();
 
+  // Rotate Chromium cleanly every 25 tasks by default to avoid long-run RAM bloat on 512MB hosts
+  const cycleTasks = Math.max(0, Number(process.env.PRBOT_CYCLE_TASKS ?? 25) || 25);
   const args = [
     "-m",
     "prbot.cli",
@@ -458,7 +468,7 @@ function spawnBotCycle(): void {
     "--max-duration-min",
     "0",
     "--max-tasks",
-    "0",
+    String(cycleTasks),
     "--verify-timeout",
     "150",
   ];
@@ -466,7 +476,7 @@ function spawnBotCycle(): void {
     args.push("--dry-run");
   }
 
-  appendLogLine(`=== ${new Date().toISOString()} supervisor: starting bot cycle (dryRun=${supervisor.dryRun}) ===`);
+  appendLogLine(`=== ${new Date().toISOString()} supervisor: starting bot cycle (maxTasks=${cycleTasks}, dryRun=${supervisor.dryRun}) ===`);
   const child = spawn("python3", args, {
     cwd: BOT_DIR,
     env: {
@@ -505,10 +515,16 @@ function spawnBotCycle(): void {
     appendLogLine(`=== ${new Date().toISOString()} supervisor: cycle ended (code=${code}, signal=${signal || "none"}) ===`);
 
     if (supervisor.desiredRunning) {
-      supervisor.restarts += 1;
-      saveSupervisorMeta();
+      if (code !== 0) {
+        supervisor.restarts += 1;
+        saveSupervisorMeta();
+      }
       const delayMs = code === 3 ? 20_000 : 5_000;
-      appendLogLine(`supervisor: auto-restarting in ${Math.round(delayMs / 1000)}s (restart #${supervisor.restarts})`);
+      appendLogLine(
+        code === 0
+          ? `supervisor: clean browser rotation — starting next cycle in ${Math.round(delayMs / 1000)}s`
+          : `supervisor: auto-restarting in ${Math.round(delayMs / 1000)}s (restart #${supervisor.restarts})`
+      );
       if (supervisor.restartTimer) clearTimeout(supervisor.restartTimer);
       supervisor.restartTimer = setTimeout(() => {
         supervisor.restartTimer = null;
@@ -571,13 +587,115 @@ function getSupervisorState(): SupervisorState {
   };
 }
 
-// Watchdog every 30s: keeps the bot alive if desiredRunning is true
+// Watchdog every 30s: restarts crashed processes AND force-recovers hung Playwright cycles (>6 min stale status)
 setInterval(() => {
-  if (supervisor.desiredRunning && !supervisor.child && !supervisor.restartTimer) {
+  if (!supervisor.desiredRunning) return;
+  if (!supervisor.child && !supervisor.restartTimer) {
     appendLogLine(`supervisor watchdog: process missing while enabled, restarting`);
     spawnBotCycle();
+    return;
+  }
+  if (supervisor.child && supervisor.startedAt && Date.now() - supervisor.startedAt > 150_000) {
+    try {
+      const mtimeMs = fs.existsSync(STATUS_PATH) ? fs.statSync(STATUS_PATH).mtimeMs : supervisor.startedAt;
+      if (Date.now() - mtimeMs > 360_000) {
+        appendLogLine(`supervisor hang-watchdog: status unchanged for >6m, killing hung process for clean restart`);
+        const hung = supervisor.child;
+        try {
+          hung.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        clearStaleBrowserLock();
+      }
+    } catch {
+      // ignore stat errors
+    }
   }
 }, 30_000);
+
+// Optional self-keepalive ping when RENDER_EXTERNAL_URL / PRBOT_KEEPALIVE_URL / APP_URL is configured
+setInterval(() => {
+  const baseUrl = String(
+    process.env.PRBOT_KEEPALIVE_URL || process.env.RENDER_EXTERNAL_URL || ""
+  ).trim().replace(/\/+$/, "");
+  if (!baseUrl) return;
+  fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(5000) }).catch(() => {});
+}, 9 * 60_000);
+
+// Remote Telegram control listener (works even when user closes their phone/browser)
+let tgOffset = 0;
+let tgPolling = false;
+async function pollTelegramCommands(): Promise<void> {
+  if (tgPolling) return;
+  const cfg = getConfigData();
+  const notify = (cfg.notify || {}) as Record<string, unknown>;
+  const token = String(notify.telegram_token || process.env.PRBOT_TELEGRAM_TOKEN || "").trim();
+  const chatId = String(notify.telegram_chat_id || process.env.PRBOT_TELEGRAM_CHAT_ID || "").trim();
+  if (!token || !chatId) return;
+
+  tgPolling = true;
+  const reply = async (text: string) => {
+    await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, text }),
+      signal: AbortSignal.timeout(8000),
+    }).catch(() => {});
+  };
+
+  try {
+    const res = await fetch(
+      `https://api.telegram.org/bot${token}/getUpdates?offset=${tgOffset}&timeout=1&limit=10`,
+      { signal: AbortSignal.timeout(6000) }
+    );
+    if (!res.ok) return;
+    const data = (await res.json()) as { ok?: boolean; result?: Array<{ update_id: number; message?: { chat?: { id?: number | string }; text?: string } }> };
+    if (!data.ok || !Array.isArray(data.result)) return;
+
+    for (const upd of data.result) {
+      tgOffset = Math.max(tgOffset, Number(upd.update_id || 0) + 1);
+      const msg = upd.message;
+      if (!msg || String(msg.chat?.id ?? "") !== chatId) continue;
+      const cmd = String(msg.text || "").trim().split(/\s+/)[0].toLowerCase();
+      if (cmd === "/status") {
+        const st = readJsonSafe<Record<string, unknown>>(STATUS_PATH, {});
+        const led = readLedgerSnapshot().stats;
+        await reply(
+          `الحالة: ${supervisor.child ? "يعمل" : "متوقف"}\n` +
+          `الوضع: ${String(st.state || "-")} (${String(st.reason || "-")})\n` +
+          `منفذة: ${led.completed} | مراجعة: ${led.reviewing} | فشل: ${led.failed}\n` +
+          `الأرباح: $${led.earned} (معلّق: $${led.pending})`
+        );
+      } else if (cmd === "/start") {
+        const problems = validateConfig(cfg);
+        if (problems.length > 0) {
+          await reply(`تعذر التشغيل: ${problems.join(" · ")}`);
+        } else {
+          startSupervisor(false);
+          await reply("تم تشغيل البوت في الخلفية 24/7.");
+        }
+      } else if (cmd === "/stop") {
+        stopSupervisor();
+        await reply("تم إيقاف البوت.");
+      } else if (cmd === "/restart") {
+        const wasDry = supervisor.dryRun;
+        stopSupervisor();
+        setTimeout(() => startSupervisor(wasDry), 2500);
+        await reply("جاري إعادة تشغيل دورة المتصفح...");
+      } else if (cmd === "/help") {
+        await reply("أوامر التحكم:\n/status - حالة البوت والأرباح\n/start - تشغيل 24/7\n/stop - إيقاف\n/restart - إعادة تشغيل المتصفح");
+      }
+    }
+  } catch {
+    // ignore transient Telegram network errors
+  } finally {
+    tgPolling = false;
+  }
+}
+setInterval(() => {
+  void pollTelegramCommands();
+}, 15_000);
 
 async function startServer() {
   bootstrapFromEnv();
@@ -597,12 +715,14 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: "2mb" }));
 
-  app.get(["/api/health", "/healthz"], (_req, res) => {
+  app.get(["/api/health", "/healthz", "/ping"], (_req, res) => {
+    const key = String(process.env.GEMINI_API_KEY || "").trim();
     res.json({
       ok: true,
       running: Boolean(supervisor.child),
       desiredRunning: supervisor.desiredRunning,
       uptimeSec: Math.round(process.uptime()),
+      aiFallbackAvailable: Boolean(key && key !== "MY_GEMINI_API_KEY"),
     });
   });
 

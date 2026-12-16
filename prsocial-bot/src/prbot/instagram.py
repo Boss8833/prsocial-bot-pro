@@ -5,10 +5,19 @@ import re
 import time
 from typing import Optional
 
+from . import brain
 from .locators import Spec, click_safe, dump_dom, find_first, page_text
 from .util import get_logger, sleep_jitter
 
 log = get_logger("instagram")
+
+_LAST_ISSUE = ""
+
+
+def last_issue() -> str:
+    """Return classification of the last Instagram failure ('', 'login', 'challenge', 'rate_limited', 'unavailable', 'not_found')."""
+    return _LAST_ISSUE
+
 
 # Instagram renders the follow button with its own label.  The Arabic word
 # for Following ("أتابعه" / "أتابع" / "تتابع") must NOT be confused with
@@ -25,6 +34,13 @@ UNLIKE_LABELS = ["إلغاء الإعجاب", "إلغاء الاعجاب", "Unli
 
 
 def _dismiss_popups(page) -> None:
+    try:
+        ig_s = brain.perceive_instagram(page)
+        for btn in (ig_s.get("dismiss_buttons") or [])[:2]:
+            if brain.click_ig_hit(page, btn.get("hit", ""), timeout_ms=2000):
+                page.wait_for_timeout(500)
+    except Exception:  # noqa: BLE001
+        pass
     for pat in (
         r"السماح بكل ملفات",
         r"Allow all cookies",
@@ -37,7 +53,7 @@ def _dismiss_popups(page) -> None:
             btn = page.locator("button, [role='button']").filter(has_text=re.compile(pat, re.I)).first
             if btn.count() and btn.is_visible():
                 click_safe(btn, timeout_ms=2500)
-                page.wait_for_timeout(600)
+                page.wait_for_timeout(500)
         except Exception:  # noqa: BLE001
             continue
 
@@ -60,7 +76,7 @@ def _username_from(url: str) -> str:
 
 _JS_LABELS = """
 (words) => {
-  const squash = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const squash = (s) => (s || '').replace(/\\s+/g, ' ').trim();
   const vis = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
   const nodes = Array.from(document.querySelectorAll('button, [role="button"], a[role="button"]'));
   for (const el of nodes) {
@@ -76,10 +92,10 @@ _JS_LABELS = """
 
 
 def _label_present(page, words: list[str]) -> bool:
-    try:
-        return bool(page.evaluate(_JS_LABELS, words))
-    except Exception:  # noqa: BLE001
-        return False
+  try:
+    return bool(page.evaluate(_JS_LABELS, words))
+  except Exception:  # noqa: BLE001
+    return False
 
 
 def _click_label(page, words: list[str], timeout_ms: int = 8000) -> bool:
@@ -107,52 +123,68 @@ def _click_label(page, words: list[str], timeout_ms: int = 8000) -> bool:
 
 def follow(page, url: str, base_url: str, timeout_sec: int = 45) -> bool:
     """Open a profile and press Follow. Returns True when follow is in place."""
+    global _LAST_ISSUE
+    _LAST_ISSUE = ""
     if not url:
+        _LAST_ISSUE = "not_found"
         return False
     if not url.startswith("http"):
         url = "%s/%s/" % (base_url.rstrip("/"), url.strip("/@"))
     log.info("instagram: following %s", url)
     page.goto(url, wait_until="domcontentloaded")
-    sleep_jitter(1.8, 2.8)
+    sleep_jitter(1.4, 2.2)
     _dismiss_popups(page)
 
     username = _username_from(page.url) or _username_from(url)
     # Wait for Instagram's React profile header to hydrate (crucial on low-CPU containers)
     hydrate_deadline = time.time() + min(18, max(8, int(timeout_sec * 0.45)))
     while time.time() < hydrate_deadline:
-        cur_url = (page.url or "").lower()
-        if "/accounts/login" in cur_url or "/challenge" in cur_url:
-            log.warning("instagram: session redirected to login/challenge (%s)", page.url)
+        ig_state = brain.perceive_instagram(page)
+        scr = ig_state.get("screen", "unknown")
+        if scr in ("login", "challenge"):
+            _LAST_ISSUE = scr
+            log.warning("instagram: session redirected to %s (%s)", scr, page.url)
             return False
-        if _label_present(page, UNFOLLOW_LABELS) or _label_present(page, FOLLOW_LABELS):
-            break
-        body_now = page_text(page)
-        if any(p in body_now.lower() for p in (
-            "page isn't available",
-            "sorry, this page isn't available",
-            "هذه الصفحة غير متوفرة",
-            "الصفحة غير متوفرة",
-            "عذرًا، هذه الصفحة غير متوفرة",
-        )):
+        if scr == "rate_limited":
+            _LAST_ISSUE = "rate_limited"
+            log.warning("instagram: temporary action limit / rate limit detected (%s)", ig_state.get("snippet", "")[:120])
+            return False
+        if scr == "unavailable":
+            _LAST_ISSUE = "unavailable"
             log.warning("instagram: profile unavailable for %s", username)
             return False
-        _dismiss_popups(page)
-        page.wait_for_timeout(800)
+        if scr in ("already_following", "follow_ready") or _label_present(page, UNFOLLOW_LABELS) or _label_present(page, FOLLOW_LABELS):
+            break
+        if ig_state.get("dismiss_buttons"):
+            _dismiss_popups(page)
+        page.wait_for_timeout(750)
 
     try:
-        page.mouse.wheel(0, 260)
-        sleep_jitter(0.4, 0.8)
-        page.mouse.wheel(0, -260)
+        page.mouse.wheel(0, 220)
+        sleep_jitter(0.3, 0.7)
+        page.mouse.wheel(0, -220)
     except Exception:  # noqa: BLE001
         pass
 
-    if _label_present(page, UNFOLLOW_LABELS):
+    ig_state = brain.perceive_instagram(page)
+    if ig_state.get("screen") == "rate_limited":
+        _LAST_ISSUE = "rate_limited"
+        log.warning("instagram: rate limited before follow click")
+        return False
+    if ig_state.get("screen") == "already_following" or _label_present(page, UNFOLLOW_LABELS):
         log.info("instagram: already following %s", username)
-        sleep_jitter(0.8, 1.3)
+        sleep_jitter(0.7, 1.2)
         return True
 
-    if not _click_label(page, FOLLOW_LABELS, timeout_ms=8000):
-        # fall back to the looser candidates
+    clicked_follow = False
+    for fb in (ig_state.get("follow_buttons") or [])[:1]:
+        if brain.click_ig_hit(page, fb.get("hit", ""), timeout_ms=6000):
+            clicked_follow = True
+            break
+    if not clicked_follow:
+        clicked_follow = _click_label(page, FOLLOW_LABELS, timeout_ms=8000)
+
+    if not clicked_follow:
         btn = find_first(
             page,
             [Spec("role", "button", name=re.compile(r"^\s*(follow(\s*back)?|متابعة|تابع)", re.I))]
@@ -163,9 +195,11 @@ def follow(page, url: str, base_url: str, timeout_sec: int = 45) -> bool:
             min(12000, timeout_sec * 1000),
         )
         if btn is None:
+            _LAST_ISSUE = "not_found"
             log.warning("instagram: follow button not found for %s (url=%s)", username, page.url)
             return False
         if not click_safe(btn):
+            _LAST_ISSUE = "not_found"
             return False
 
     # Wait until the button turns into "Following / أتابع / أتابعه"; Instagram sometimes
@@ -173,23 +207,30 @@ def follow(page, url: str, base_url: str, timeout_sec: int = 45) -> bool:
     for attempt in range(2):
         deadline = time.time() + 14
         while time.time() < deadline:
-            if _label_present(page, UNFOLLOW_LABELS):
+            cur_s = brain.perceive_instagram(page)
+            if cur_s.get("screen") == "rate_limited":
+                _LAST_ISSUE = "rate_limited"
+                log.warning("instagram: rate limit popup appeared right after clicking follow for %s", username)
+                return False
+            if cur_s.get("screen") == "already_following" or _label_present(page, UNFOLLOW_LABELS):
                 log.info("instagram: follow confirmed for %s", username)
-                sleep_jitter(1.0, 1.8)
+                sleep_jitter(0.9, 1.5)
                 return True
-            page.wait_for_timeout(700)
+            if cur_s.get("dismiss_buttons"):
+                _dismiss_popups(page)
+            page.wait_for_timeout(650)
         if attempt == 0:
             log.info("instagram: reloading %s to check the follow again", username)
             try:
                 page.reload(wait_until="domcontentloaded")
-                page.wait_for_timeout(2500)
+                page.wait_for_timeout(2000)
                 _dismiss_popups(page)
             except Exception as exc:  # noqa: BLE001
                 log.debug("reload failed: %s", exc)
                 break
             if _label_present(page, UNFOLLOW_LABELS):
                 log.info("instagram: follow confirmed for %s", username)
-                sleep_jitter(1.0, 1.6)
+                sleep_jitter(0.9, 1.4)
                 return True
             if not _click_label(page, FOLLOW_LABELS, timeout_ms=8000):
                 break
@@ -197,9 +238,13 @@ def follow(page, url: str, base_url: str, timeout_sec: int = 45) -> bool:
     body = page_text(page)
     if any(w.lower() in body.lower() for w in ("أتابعه", "أتابع", "تتابعه", "Following", "Requested", "إلغاء المتابعة")):
         log.info("instagram: follow confirmed for %s", username)
-        sleep_jitter(1.0, 1.6)
+        sleep_jitter(0.9, 1.4)
         return True
-    log.warning("instagram: follow not confirmed for %s", username)
+    if re.search(r"try again later|we restrict certain activity|action blocked|حاول مرة أخرى لاحق", body, re.I):
+        _LAST_ISSUE = "rate_limited"
+    else:
+        _LAST_ISSUE = "not_confirmed"
+    log.warning("instagram: follow not confirmed for %s (%s)", username, _LAST_ISSUE)
     return False
 
 

@@ -43,6 +43,18 @@ class BrainHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_POST(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length) if length > 0 else b""
+        if self.path == "/mock-ai":
+            payload = json.loads(raw.decode("utf-8") or "{}")
+            prompt = str(payload.get("input") or "")
+            m = __import__("re").search(r'"hit":\s*"([^"]+)"', prompt)
+            hit_id = m.group(1) if m else "h1"
+            self._send(
+                json.dumps({"output_text": json.dumps({"action": "click", "hit": hit_id, "reason": "test_pick"})}),
+                ctype="application/json",
+            )
+            return
         if self.path.startswith("/api/verify/"):
             target = self.path.rsplit("/", 1)[-1]
             SCENARIO["verified"].append(target)
@@ -190,6 +202,24 @@ class BrainHandler(BaseHTTPRequestHandler):
                 return self._send(html)
             return self._send("<!doctype html><html dir='rtl' lang='ar'><body><p>لا توجد مهام</p></body></html>")
 
+        if path == "/ig_rate_limited":
+            return self._send(
+                "<!doctype html><html><body><div>Try Again Later</div><p>We limit how often you can do certain things.</p><button>OK</button></body></html>"
+            )
+
+        if path == "/ig_unavailable":
+            return self._send(
+                "<!doctype html><html><body><h2>Sorry, this page isn't available.</h2><p>The link you followed may be broken.</p></body></html>"
+            )
+
+        if path == "/ig_popup_follow":
+            return self._send(
+                """<!doctype html><html dir="rtl" lang="ar"><body>
+                <div id="cookie-box"><button type="button" onclick="this.parentNode.remove()">Not now</button></div>
+                <button type="button" id="fbtn" onclick="this.innerText='Following'">Follow</button>
+                </body></html>"""
+            )
+
         return self._send("<!doctype html><body>ext</body>")
 
 
@@ -271,6 +301,44 @@ def main() -> int:
         check("Case 4 clicked 'المهمة التالية'", nxt.get("clicked") is True, nxt)
         check("Case 4 next task @eterna_dj modal opened with start button", nxt_modal.get("handle") == "eterna_dj" and nxt_modal.get("has_start") is True, nxt_modal)
         check("Case 4 completed fast (<10s)", elapsed4 < 10, elapsed4)
+
+        # Case 5: Failure memory suppression (Ledger.target_memory)
+        led = Ledger(os.path.join(tmp, "state", "mem.sqlite3"))
+        led.remember_failure("bad_user", "rate_limited")
+        check("Case 5 failure sets cooldown suppression immediately", "bad_user" in led.suppressed_targets())
+        led.remember_success("bad_user")
+        check("Case 5 remember_success clears suppression", "bad_user" not in led.suppressed_targets())
+        led.remember_failure("broken_user", "unavailable", hard=True)
+        check("Case 5 hard failure suppresses target", "broken_user" in led.suppressed_targets())
+        led.close()
+
+        # Case 6: Instagram DOM brain (popups, rate_limited, unavailable, follow click)
+        from prbot import instagram as ig_mod
+
+        page.goto(base + "/ig_rate_limited")
+        s_rl = brain.perceive_instagram(page)
+        check("Case 6 perceives rate_limited screen", s_rl.get("screen") == "rate_limited", s_rl)
+        check("Case 6 follow returns False & classifies rate_limited", not ig_mod.follow(page, base + "/ig_rate_limited", base) and ig_mod.last_issue() == "rate_limited", ig_mod.last_issue())
+
+        page.goto(base + "/ig_unavailable")
+        s_un = brain.perceive_instagram(page)
+        check("Case 6 perceives unavailable screen", s_un.get("screen") == "unavailable", s_un)
+        check("Case 6 follow classifies unavailable", not ig_mod.follow(page, base + "/ig_unavailable", base) and ig_mod.last_issue() == "unavailable", ig_mod.last_issue())
+
+        ok_follow = ig_mod.follow(page, base + "/ig_popup_follow", base)
+        check("Case 6 dismisses popup & completes Follow -> Following", ok_follow is True, ig_mod.last_issue())
+
+        # Case 7: Optional brain_ai Gemini recovery fallback (tested against local mock endpoint)
+        from prbot import brain_ai
+
+        SCENARIO["mode"] = "tasks_continue_next"
+        page.goto(base + "/tasks")
+        st_ai = brain.perceive(page, "iliatopuria")
+        os.environ["GEMINI_API_KEY"] = "test-key-local"
+        brain_ai._LAST_CALL_AT = 0.0
+        dec = brain_ai.decide_recovery(st_ai, "iliatopuria", goal="verify_task", endpoint_url=base + "/mock-ai")
+        os.environ.pop("GEMINI_API_KEY", None)
+        check("Case 7 brain_ai returned valid click candidate", dec.get("action") == "click" and bool(dec.get("hit")), dec)
     finally:
         context.close()
         pw.stop()

@@ -25,6 +25,13 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS target_memory (
+    target TEXT PRIMARY KEY,
+    fails INTEGER DEFAULT 0,
+    last_reason TEXT,
+    cooldown_until REAL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 """
 
@@ -131,6 +138,46 @@ class Ledger:
     def get_meta(self, key: str, default: str = "") -> str:
         row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row["value"] if row else default
+
+    def remember_failure(self, target: str, reason: str, hard: bool = False, cooldown_sec: int = 7200) -> int:
+        import time
+
+        key = (target or "").strip().lower().lstrip("@")
+        if not key:
+            return 0
+        row = self.conn.execute(
+            "SELECT fails FROM target_memory WHERE target=?", (key,)
+        ).fetchone()
+        fails = int(row["fails"]) + (2 if hard else 1) if row else (2 if hard else 1)
+        mult = min(12, max(1, fails))
+        until = time.time() + (86400 * 7 if hard else cooldown_sec * mult)
+        self.conn.execute(
+            "INSERT INTO target_memory (target, fails, last_reason, cooldown_until, updated_at)"
+            " VALUES (?,?,?,?,?)"
+            " ON CONFLICT(target) DO UPDATE SET"
+            " fails=excluded.fails, last_reason=excluded.last_reason,"
+            " cooldown_until=excluded.cooldown_until, updated_at=excluded.updated_at",
+            (key, fails, (reason or "")[:300], until, utcnow_iso()),
+        )
+        self.conn.commit()
+        return fails
+
+    def remember_success(self, target: str) -> None:
+        key = (target or "").strip().lower().lstrip("@")
+        if not key:
+            return
+        self.conn.execute("DELETE FROM target_memory WHERE target=?", (key,))
+        self.conn.commit()
+
+    def suppressed_targets(self) -> set[str]:
+        import time
+
+        now = time.time()
+        rows = self.conn.execute(
+            "SELECT target FROM target_memory WHERE fails >= 2 OR cooldown_until > ?",
+            (now,),
+        ).fetchall()
+        return {str(r["target"]).lower() for r in rows if r["target"]}
 
     def close(self) -> None:
         self.conn.close()

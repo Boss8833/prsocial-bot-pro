@@ -16,9 +16,11 @@ from .util import get_logger
 
 log = get_logger("brain")
 
-_JS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "js", "perceive.js")
-with open(_JS_PATH, "r", encoding="utf-8") as _fh:
+_JS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "js")
+with open(os.path.join(_JS_DIR, "perceive.js"), "r", encoding="utf-8") as _fh:
     JS_PERCEIVE = _fh.read()
+with open(os.path.join(_JS_DIR, "ig_perceive.js"), "r", encoding="utf-8") as _fh:
+    JS_IG_PERCEIVE = _fh.read()
 
 
 def perceive(page, target: str = "") -> dict[str, Any]:
@@ -303,4 +305,65 @@ def inspect_my_tasks_and_confirm(page, target: str) -> dict[str, Any]:
             log.info("brain: found @%s already in tab '%s' (verdict=%s)", clean_target, tab.get("text"), verdict)
             return {"status": "already_verdict", "verdict": verdict, "state": checked}
 
+    if recover_with_ai(page, clean_target):
+        res_ai = try_verify_on_current_screen(page, clean_target)
+        if res_ai["status"] != "not_here":
+            return res_ai
+
     return {"status": "not_here", "verdict": "", "state": state}
+
+
+def perceive_instagram(page) -> dict[str, Any]:
+    """Inspect the live Instagram page DOM and classify popups, rate limits, and action buttons."""
+    try:
+        return page.evaluate(JS_IG_PERCEIVE) or {"screen": "unknown"}
+    except Exception as exc:  # noqa: BLE001
+        log.debug("perceive_instagram failed: %s", exc)
+        return {"screen": "unknown", "dismiss_buttons": [], "follow_buttons": [], "following_buttons": []}
+
+
+def click_ig_hit(page, hit_id: str, timeout_ms: int = 5000) -> bool:
+    """Click a tagged Instagram element identified by data-prbot-ighit."""
+    if not hit_id:
+        return False
+    try:
+        loc = page.locator("[data-prbot-ighit='%s']" % hit_id).first
+        if not loc.count():
+            return False
+        return click_safe(loc, timeout_ms=timeout_ms)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("click_ig_hit(%s) failed: %s", hit_id, exc)
+        return False
+
+
+def recover_with_ai(page, target: str) -> bool:
+    """Optional Gemini fallback: ask Gemini what single safe click/navigation to try on an unfamiliar screen."""
+    from . import brain_ai
+
+    if not brain_ai.available():
+        return False
+    state = perceive(page, target)
+    decision = brain_ai.decide_recovery(state, target, goal="verify_task")
+    if not decision:
+        return False
+    act = decision.get("action")
+    if act == "click" and decision.get("hit"):
+        if click_hit(page, decision["hit"]):
+            page.wait_for_timeout(1400)
+            return True
+    elif act == "reload":
+        try:
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_timeout(1500)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+    elif act == "back":
+        try:
+            page.go_back(wait_until="domcontentloaded")
+            page.wait_for_timeout(1200)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
