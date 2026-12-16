@@ -774,16 +774,6 @@ async function startServer() {
   const savedMeta = loadSupervisorMeta();
   supervisor.restarts = savedMeta.restarts;
   const shouldAutoStart = savedMeta.desiredRunning || process.env.PRBOT_AUTO_START === "true";
-  if (shouldAutoStart) {
-    const cfg = getConfigData();
-    if (validateConfig(cfg).length === 0) {
-      startSupervisor(savedMeta.dryRun);
-      void notifyTelegramStartup();
-    } else {
-      supervisor.desiredRunning = false;
-      saveSupervisorMeta();
-    }
-  }
 
   const app = express();
   app.use(express.json({ limit: "2mb" }));
@@ -1078,12 +1068,17 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== "production") {
-    const { createServer: createViteServer } = await import("vite");
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
+    const viteReady = import("vite").then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: { middlewareMode: true },
+        appType: "spa",
+      }).then((v) => v.middlewares)
+    );
+    app.use((req, res, next) => {
+      viteReady
+        .then((middlewares) => middlewares(req, res, next))
+        .catch(next);
     });
-    app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, "dist");
     app.use(express.static(distDir));
@@ -1094,6 +1089,18 @@ async function startServer() {
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`PR.SOCIAL Bot Console listening on http://0.0.0.0:${PORT}`);
+    if (shouldAutoStart) {
+      setTimeout(() => {
+        const cfg = getConfigData();
+        if (validateConfig(cfg).length === 0) {
+          startSupervisor(savedMeta.dryRun);
+          void notifyTelegramStartup();
+        } else {
+          supervisor.desiredRunning = false;
+          saveSupervisorMeta();
+        }
+      }, 1500);
+    }
   });
 }
 
