@@ -4,6 +4,7 @@ import path from "path";
 import { spawn, spawnSync } from "child_process";
 import type { ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
+import { GoogleGenAI } from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -814,6 +815,84 @@ async function startServer() {
   app.get("/api/logs", (req, res) => {
     const limit = Math.min(500, Math.max(20, Number(req.query.limit || 200)));
     res.json({ lines: readLogTail(limit) });
+  });
+
+  app.post("/api/ai/analyze-sequence", async (_req, res) => {
+    const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
+    if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+      res.status(400).json({
+        error: "مفتاح GEMINI_API_KEY غير مضبوط في Settings > Secrets أو متغيرات البيئة على Render.",
+      });
+      return;
+    }
+
+    try {
+      const statusJson = readJsonSafe<Record<string, unknown> | null>(STATUS_PATH, null);
+      const ledger = readLedgerSnapshot();
+      const recentLogs = readLogTail(60)
+        .map((line) => line.replace(/(sessionid|token|password|cookie)\s*[:=]\s*\S+/gi, "[redacted]"))
+        .join("\n");
+
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+      });
+
+      const interaction = await ai.interactions.create({
+        model: "gemini-4-hydrogen",
+        store: false,
+        system_instruction:
+          "You are an expert operations engineer analyzing an automated PR.SOCIAL + Instagram task bot. " +
+          "Expected strict execution sequence: 1) /tasks -> pick highest-reward task -> press 'بدء' -> capture IG link; " +
+          "2) open single IG tab -> execute Follow/Like -> close IG tab; " +
+          "3) return to PR.SOCIAL ('مواصلة' or /my-tasks 'قيد التنفيذ') -> click 'التحقق من متابعتي'; " +
+          "4) if 'قيد المراجعة', click 'المهمة التالية' without waiting 60 minutes. " +
+          "Reply in clear, concise Arabic JSON explaining the observed sequence and exact next action.",
+        input: JSON.stringify({
+          supervisor: getSupervisorState(),
+          status: statusJson,
+          stats: ledger.stats,
+          recentTasks: ledger.recent.slice(0, 8),
+          recentLogs,
+        }),
+        generation_config: { thinking_level: "low" },
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              headline: { type: "string", description: "Short Arabic title of current sequence state." },
+              stepsOrder: { type: "string", description: "Concise Arabic trace of observed task steps in order." },
+              rootCause: { type: "string", description: "Arabic diagnosis of any bottleneck, stall, or confirmation." },
+              nextAction: { type: "string", description: "Exact recommended Arabic action for the user." },
+              recommendedCommand: {
+                type: "string",
+                enum: ["none", "resume", "reconcile", "doctor", "restart", "update_sessionid"],
+              },
+            },
+            required: ["headline", "stepsOrder", "rootCause", "nextAction", "recommendedCommand"],
+          },
+        },
+      });
+
+      const rawText = String(interaction.output_text || "").trim();
+      const parsed = JSON.parse(rawText || "{}") as Record<string, unknown>;
+      res.json({
+        ok: true,
+        analysis: {
+          headline: String(parsed.headline || "تحليل تسلسل المهام").slice(0, 200),
+          stepsOrder: String(parsed.stepsOrder || "").slice(0, 1000),
+          rootCause: String(parsed.rootCause || "").slice(0, 800),
+          nextAction: String(parsed.nextAction || "").slice(0, 500),
+          recommendedCommand: String(parsed.recommendedCommand || "none"),
+          engineState: String(statusJson?.state || (supervisor.child ? "running" : "idle")).slice(0, 64),
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(502).json({ error: `تعذر إتمام تحليل Gemini: ${msg}` });
+    }
   });
 
   app.get("/api/config", (_req, res) => {

@@ -76,6 +76,17 @@ export interface OverviewResponse {
   logs: string[];
 }
 
+export interface SequenceAnalysisReport {
+  id?: string;
+  headline: string;
+  rootCause: string;
+  nextAction: string;
+  stepsOrder: string;
+  recommendedCommand: "none" | "resume" | "reconcile" | "doctor" | "restart" | "update_sessionid";
+  engineState: string;
+  createdAt?: string;
+}
+
 export interface BotConfig {
   state_dir: string;
   browser: {

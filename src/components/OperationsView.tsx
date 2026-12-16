@@ -1,10 +1,12 @@
 import { useMemo, useState } from "react";
-import { Play, Square, RefreshCw, KeyRound, ShieldAlert, ArrowLeft, Copy, Check } from "lucide-react";
-import type { OverviewResponse } from "../types";
+import { Play, Square, RefreshCw, KeyRound, ShieldAlert, ArrowLeft, Copy, Check, Sparkles } from "lucide-react";
+import type { OverviewResponse, SequenceAnalysisReport } from "../types";
 
 interface Props {
   data: OverviewResponse;
   busyAction: string | null;
+  latestAnalysis: SequenceAnalysisReport | null;
+  onAnalyzeSequence: () => Promise<void>;
   onStart: (dryRun: boolean) => Promise<void>;
   onStop: () => Promise<void>;
   onRefresh: () => Promise<void>;
@@ -40,6 +42,8 @@ const ROW_STATUS_LABELS: Record<string, { label: string; tone: string }> = {
 export function OperationsView({
   data,
   busyAction,
+  latestAnalysis,
+  onAnalyzeSequence,
   onStart,
   onStop,
   onRefresh,
@@ -209,6 +213,15 @@ export function OperationsView({
               )}
               <button
                 type="button"
+                disabled={busyAction !== null}
+                onClick={onAnalyzeSequence}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-indigo-50 border border-indigo-200 text-indigo-800 rounded-md hover:bg-indigo-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{busyAction === "analyze" ? "جاري التحليل..." : "تحليل التسلسل (Gemini)"}</span>
+              </button>
+              <button
+                type="button"
                 onClick={onRefresh}
                 className="inline-flex items-center justify-center p-2 text-slate-600 border border-slate-200 rounded-md hover:bg-slate-50 transition-colors"
                 title="تحديث فوري"
@@ -317,6 +330,34 @@ export function OperationsView({
           </form>
         </div>
       </div>
+
+      {latestAnalysis && (
+        <div className="bg-white border border-indigo-200 rounded-lg p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+              <Sparkles className="w-4 h-4 text-indigo-600 shrink-0" />
+              <span>{latestAnalysis.headline}</span>
+            </div>
+            <span className="text-xs text-slate-500 font-mono-tabular">
+              {latestAnalysis.recommendedCommand !== "none" ? `الإجراء المقترح: ${latestAnalysis.recommendedCommand}` : "تسلسل سليم"}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+            <div className="bg-slate-50 rounded-md p-3 space-y-1">
+              <div className="font-semibold text-slate-700">تتبّع خطوات التنفيذ</div>
+              <p className="text-slate-600 leading-relaxed">{latestAnalysis.stepsOrder || "-"}</p>
+            </div>
+            <div className="bg-slate-50 rounded-md p-3 space-y-1">
+              <div className="font-semibold text-slate-700">تشخيص الحالة</div>
+              <p className="text-slate-600 leading-relaxed">{latestAnalysis.rootCause || "-"}</p>
+            </div>
+            <div className="bg-indigo-50/70 rounded-md p-3 space-y-1">
+              <div className="font-semibold text-indigo-900">الخطوة التالية الموصى بها</div>
+              <p className="text-indigo-800 leading-relaxed">{latestAnalysis.nextAction || "-"}</p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Live Logs */}
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">

@@ -1,9 +1,22 @@
-import { useCallback, useEffect, useState } from "react";
-import { Activity, Settings, Terminal, Play, Square } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Activity, Settings, Terminal, Play, Square, Cloud, LogOut } from "lucide-react";
+import { onAuthStateChanged, type User } from "firebase/auth";
 import { OperationsView } from "./components/OperationsView";
 import { SettingsView } from "./components/SettingsView";
 import { DiagnosticsView } from "./components/DiagnosticsView";
-import type { BotConfig, OverviewResponse } from "./types";
+import { auth, signInWithGoogle, signOutUser } from "./firebase";
+import {
+  loadCloudSnapshot,
+  saveSequenceAnalysisToCloud,
+  syncOverviewToCloud,
+} from "./services/cloudSync";
+import type {
+  BotConfig,
+  LedgerRow,
+  LedgerStats,
+  OverviewResponse,
+  SequenceAnalysisReport,
+} from "./types";
 
 type Tab = "operations" | "settings" | "diagnostics";
 
@@ -13,6 +26,11 @@ export default function App() {
   const [config, setConfig] = useState<BotConfig | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [cloudStats, setCloudStats] = useState<LedgerStats | null>(null);
+  const [cloudRecent, setCloudRecent] = useState<LedgerRow[]>([]);
+  const [latestAnalysis, setLatestAnalysis] = useState<SequenceAnalysisReport | null>(null);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -42,6 +60,54 @@ export default function App() {
     const timer = setInterval(loadOverview, 6000);
     return () => clearInterval(timer);
   }, [loadOverview, loadConfig]);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      setAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (!authReady || !user?.uid) {
+      setCloudStats(null);
+      setCloudRecent([]);
+      return;
+    }
+    let cancelled = false;
+    void loadCloudSnapshot(user.uid).then((snap) => {
+      if (cancelled) return;
+      setCloudStats(snap.stats);
+      setCloudRecent(snap.recent);
+      if (snap.analyses.length > 0) {
+        setLatestAnalysis((prev) => prev || snap.analyses[0]);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user?.uid]);
+
+  useEffect(() => {
+    if (!authReady || !user?.uid || !overview) return;
+    void syncOverviewToCloud(user.uid, overview);
+  }, [authReady, user?.uid, overview]);
+
+  const effectiveOverview = useMemo<OverviewResponse | null>(() => {
+    if (!overview) return null;
+    const localEmpty = overview.ledger.stats.total === 0 && overview.ledger.recent.length === 0;
+    if (localEmpty && cloudStats) {
+      return {
+        ...overview,
+        ledger: {
+          stats: cloudStats,
+          recent: cloudRecent,
+        },
+      };
+    }
+    return overview;
+  }, [overview, cloudStats, cloudRecent]);
 
   const showNotice = (kind: "ok" | "error", text: string) => {
     setNotice({ kind, text });
@@ -209,7 +275,51 @@ export default function App() {
     };
   };
 
-  const running = Boolean(overview?.supervisor.running);
+  const handleAnalyzeSequence = async () => {
+    setBusyAction("analyze");
+    try {
+      const res = await fetch("/api/ai/analyze-sequence", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok || !data.analysis) {
+        showNotice("error", data.error || "تعذر تحليل تسلسل المهام");
+        return;
+      }
+      const report = data.analysis as SequenceAnalysisReport;
+      setLatestAnalysis(report);
+      if (user?.uid) {
+        await saveSequenceAnalysisToCloud(user.uid, report);
+      }
+      showNotice("ok", "تم تحليل تسلسل المهام عبر Gemini بنجاح");
+    } catch {
+      showNotice("error", "تعذر الاتصال بخدمة التحليل");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCloudSignIn = async () => {
+    setBusyAction("auth");
+    try {
+      await signInWithGoogle();
+      showNotice("ok", "تم ربط حسابك السحابي لحفظ السجل تلقائياً");
+    } catch {
+      showNotice("error", "تعذر تسجيل الدخول السحابي عبر Google");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCloudSignOut = async () => {
+    setBusyAction("auth");
+    try {
+      await signOutUser();
+      showNotice("ok", "تم تسجيل الخروج من المزامنة السحابية");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const running = Boolean(effectiveOverview?.supervisor.running);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col lg:flex-row">
@@ -261,19 +371,51 @@ export default function App() {
           </nav>
         </div>
 
-        <div className="hidden lg:block p-4 border-t border-slate-800 text-xs text-slate-400 space-y-1">
-          <div className="flex items-center justify-between">
+        <div className="p-4 border-t border-slate-800 text-xs text-slate-400 space-y-2.5">
+          <div className="hidden lg:flex items-center justify-between">
             <span>حالة المشرف</span>
             <span className={running ? "text-emerald-400 font-semibold" : "text-slate-400"}>
               {running ? "يعمل" : "متوقف"}
             </span>
           </div>
-          <div className="flex items-center justify-between">
+          <div className="hidden lg:flex items-center justify-between">
             <span>الأرباح المسجلة</span>
             <span className="font-mono-tabular text-slate-200">
-              ${(overview?.ledger.stats.earned ?? 0).toFixed(4)}
+              ${(effectiveOverview?.ledger.stats.earned ?? 0).toFixed(4)}
             </span>
           </div>
+          {user ? (
+            <div className="pt-2 border-t border-slate-800 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] text-emerald-400 font-medium flex items-center gap-1">
+                  <Cloud className="w-3 h-3 shrink-0" />
+                  <span>سجل محفوظ سحابياً</span>
+                </div>
+                <div className="text-[11px] text-slate-400 truncate" dir="ltr" title={user.email || ""}>
+                  {user.email || "Google Sync"}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={handleCloudSignOut}
+                className="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-white shrink-0"
+                title="تسجيل الخروج"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={!authReady || busyAction !== null}
+              onClick={handleCloudSignIn}
+              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium bg-slate-800 text-slate-100 rounded-md hover:bg-slate-700 disabled:opacity-50 transition-colors"
+            >
+              <Cloud className="w-3.5 h-3.5 shrink-0" />
+              <span>حفظ السجل في قاعدة البيانات</span>
+            </button>
+          )}
         </div>
       </aside>
 
@@ -324,14 +466,16 @@ export default function App() {
             </div>
           )}
 
-          {!overview ? (
+          {!effectiveOverview ? (
             <div className="bg-white border border-slate-200 rounded-lg p-8 text-sm text-slate-500">
               جاري تحميل حالة البوت...
             </div>
           ) : tab === "operations" ? (
             <OperationsView
-              data={overview}
+              data={effectiveOverview}
               busyAction={busyAction}
+              latestAnalysis={latestAnalysis}
+              onAnalyzeSequence={handleAnalyzeSequence}
               onStart={handleStart}
               onStop={handleStop}
               onRefresh={loadOverview}
@@ -342,7 +486,7 @@ export default function App() {
           ) : tab === "settings" ? (
             <SettingsView
               config={config}
-              cookies={overview.cookies}
+              cookies={effectiveOverview.cookies}
               busyAction={busyAction}
               onSaveConfig={handleSaveConfig}
               onImportCookiesJson={handleImportCookiesJson}
@@ -351,7 +495,7 @@ export default function App() {
             />
           ) : (
             <DiagnosticsView
-              data={overview}
+              data={effectiveOverview}
               onRunAction={handleRunAction}
               onRunTest={handleRunTest}
             />

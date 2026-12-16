@@ -1,0 +1,74 @@
+{
+  "entities": {
+    "BotSummary": {
+      "title": "BotSummary",
+      "description": "Cloud snapshot of cumulative PR.SOCIAL bot earnings, counts, and latest engine status per user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "total": { "type": "number" },
+        "completed": { "type": "number" },
+        "reviewing": { "type": "number" },
+        "failed": { "type": "number" },
+        "rejected": { "type": "number" },
+        "skipped": { "type": "number" },
+        "earned": { "type": "number" },
+        "pending": { "type": "number" },
+        "lastTask": { "type": "string", "maxLength": 120 },
+        "engineState": { "type": "string", "maxLength": 64 },
+        "engineReason": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "total", "completed", "reviewing", "failed", "rejected", "skipped", "earned", "pending", "lastTask", "engineState", "engineReason", "updatedAt"]
+    },
+    "TaskRecord": {
+      "title": "TaskRecord",
+      "description": "Individual PR.SOCIAL task execution record synced from local SQLite ledger.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "localTaskId": { "type": "number" },
+        "network": { "type": "string", "maxLength": 40 },
+        "action": { "type": "string", "maxLength": 40 },
+        "target": { "type": "string", "maxLength": 120 },
+        "reward": { "type": "number" },
+        "status": { "type": "string", "enum": ["completed", "reviewing", "failed", "rejected", "skipped", "lost", "duplicate"] },
+        "detail": { "type": "string", "maxLength": 500 },
+        "durationSec": { "type": "number" },
+        "recordedAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "localTaskId", "network", "action", "target", "reward", "status", "detail", "durationSec", "recordedAt", "updatedAt"]
+    },
+    "SequenceAnalysis": {
+      "title": "SequenceAnalysis",
+      "description": "Gemini AI diagnostic report analyzing task-execution sequence logs and recovery advice.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "headline": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "rootCause": { "type": "string", "maxLength": 800 },
+        "nextAction": { "type": "string", "maxLength": 500 },
+        "stepsOrder": { "type": "string", "maxLength": 1000 },
+        "recommendedCommand": { "type": "string", "enum": ["none", "resume", "reconcile", "doctor", "restart", "update_sessionid"] },
+        "engineState": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "headline", "rootCause", "nextAction", "stepsOrder", "recommendedCommand", "engineState", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/bot_state/{docId}": {
+      "schema": { "$ref": "#/entities/BotSummary" },
+      "description": "Stores live synced earnings and task summary for the signed-in user."
+    },
+    "/users/{userId}/task_records/{taskId}": {
+      "schema": { "$ref": "#/entities/TaskRecord" },
+      "description": "Stores synced recent and completed task records keyed by deterministic local task ID."
+    },
+    "/users/{userId}/sequence_analyses/{analysisId}": {
+      "schema": { "$ref": "#/entities/SequenceAnalysis" },
+      "description": "Stores Gemini task-sequence diagnostic reports saved by the user."
+    }
+  }
+}

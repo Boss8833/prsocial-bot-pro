@@ -1,0 +1,132 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidBotSummary(data) {
+      return data.keys().hasAll([
+          'ownerId', 'total', 'completed', 'reviewing', 'failed',
+          'rejected', 'skipped', 'earned', 'pending', 'lastTask',
+          'engineState', 'engineReason', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'total', 'completed', 'reviewing', 'failed',
+          'rejected', 'skipped', 'earned', 'pending', 'lastTask',
+          'engineState', 'engineReason', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.total is number && data.total >= 0
+        && data.completed is number && data.completed >= 0
+        && data.reviewing is number && data.reviewing >= 0
+        && data.failed is number && data.failed >= 0
+        && data.rejected is number && data.rejected >= 0
+        && data.skipped is number && data.skipped >= 0
+        && data.earned is number && data.earned >= 0
+        && data.pending is number && data.pending >= 0
+        && data.lastTask is string && data.lastTask.size() <= 120
+        && data.engineState is string && data.engineState.size() <= 64
+        && data.engineReason is string && data.engineReason.size() <= 500
+        && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidTaskRecord(data) {
+      return data.keys().hasAll([
+          'ownerId', 'localTaskId', 'network', 'action', 'target',
+          'reward', 'status', 'detail', 'durationSec', 'recordedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'localTaskId', 'network', 'action', 'target',
+          'reward', 'status', 'detail', 'durationSec', 'recordedAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.localTaskId is number && data.localTaskId >= 0
+        && data.network is string && data.network.size() <= 40
+        && data.action is string && data.action.size() <= 40
+        && data.target is string && data.target.size() <= 120
+        && data.reward is number && data.reward >= 0
+        && data.status in ['completed', 'reviewing', 'failed', 'rejected', 'skipped', 'lost', 'duplicate']
+        && data.detail is string && data.detail.size() <= 500
+        && data.durationSec is number && data.durationSec >= 0
+        && data.recordedAt is string && data.recordedAt.size() <= 64
+        && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidSequenceAnalysis(data) {
+      return data.keys().hasAll([
+          'ownerId', 'headline', 'rootCause', 'nextAction',
+          'stepsOrder', 'recommendedCommand', 'engineState', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'headline', 'rootCause', 'nextAction',
+          'stepsOrder', 'recommendedCommand', 'engineState', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.headline is string && data.headline.size() >= 1 && data.headline.size() <= 200
+        && data.rootCause is string && data.rootCause.size() <= 800
+        && data.nextAction is string && data.nextAction.size() <= 500
+        && data.stepsOrder is string && data.stepsOrder.size() <= 1000
+        && data.recommendedCommand in ['none', 'resume', 'reconcile', 'doctor', 'restart', 'update_sessionid']
+        && data.engineState is string && data.engineState.size() <= 64
+        && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    match /users/{userId}/bot_state/{docId} {
+      allow get: if isValidId(userId) && isValidId(docId) && isOwner(userId);
+      allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(userId) && isValidId(docId) && isOwner(userId) && isValidBotSummary(incoming());
+      allow update: if isValidId(userId) && isValidId(docId) && isOwner(userId)
+        && isValidBotSummary(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'total', 'completed', 'reviewing', 'failed', 'rejected', 'skipped',
+          'earned', 'pending', 'lastTask', 'engineState', 'engineReason', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(docId) && isOwner(userId);
+    }
+
+    match /users/{userId}/task_records/{taskId} {
+      allow get: if isValidId(userId) && isValidId(taskId) && isOwner(userId);
+      allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(userId) && isValidId(taskId) && isOwner(userId) && isValidTaskRecord(incoming());
+      allow update: if isValidId(userId) && isValidId(taskId) && isOwner(userId)
+        && isValidTaskRecord(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().localTaskId == existing().localTaskId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'network', 'action', 'target', 'reward', 'status', 'detail', 'durationSec', 'recordedAt', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(taskId) && isOwner(userId);
+    }
+
+    match /users/{userId}/sequence_analyses/{analysisId} {
+      allow get: if isValidId(userId) && isValidId(analysisId) && isOwner(userId);
+      allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(userId) && isValidId(analysisId) && isOwner(userId) && isValidSequenceAnalysis(incoming());
+      allow update: if false;
+      allow delete: if isValidId(userId) && isValidId(analysisId) && isOwner(userId);
+    }
+  }
+}

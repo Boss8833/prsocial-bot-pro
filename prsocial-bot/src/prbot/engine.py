@@ -622,6 +622,16 @@ class Engine:
                     return "follow_review_wait"
 
                 reason = self.prs.refusal_message() or "the task did not start"
+                if not self.prs.refusal_message() and not self.prs.follow_review_hold():
+                    if brain.recover_with_ai(
+                        self.prs.page,
+                        picked,
+                        goal="start_task_and_reveal_link",
+                        sequence=["opened_card:%s" % picked, "clicked_start", "no_link_or_verify_visible"],
+                    ):
+                        steps = self.prs.read_steps(card.get("id", ""))
+                        if steps.get("follow_url") or steps.get("post_url") or steps.get("has_ig_link") or self.prs.has_confirm_button():
+                            break
                 log.warning("task %s was refused: %s", picked, reason)
                 self._refused = True
                 if attempt >= max_refusals or not self.prs.next_task():
