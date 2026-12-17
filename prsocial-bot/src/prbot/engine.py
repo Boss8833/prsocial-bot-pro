@@ -575,10 +575,6 @@ class Engine:
                     reward=0.0, detail="the card of the task did not open",
                 )
                 self.prs.close_modal()
-                try:
-                    self.prs.open_tasks()
-                except Exception:  # noqa: BLE001
-                    pass
                 return "skipped"
 
             if not self.prs.has_start_button(card.get("id", "")) and not self.prs.has_confirm_button():
@@ -588,18 +584,19 @@ class Engine:
                     self.prs.close_modal()
                     return "follow_review_wait"
 
-            # the platform can refuse a task - "كل الأماكن محجوزة" - and
-            # then it offers the next one.  The bot presses "المهمة التالية"
-            # right away and keeps working instead of losing the slot.
-            max_refusals = max(1, int(self.runner.get("max_task_refusals", 8)))
+            # When "كل الأماكن محجوزة" appears, never sleep and never reload /tasks:
+            # press "المهمة التالية" immediately and press "بدء" on the next task continuously.
+            max_chain = max(500, int(self.runner.get("max_task_refusals", 0) or 0))
+            active_card_id = card.get("id", "")
             steps = {}
-            for attempt in range(max_refusals + 1):
-                if not self.prs.start_task(target=picked, card_id=card.get("id", "")):
+            for _attempt in range(max_chain):
+                if not self.prs.start_task(target=picked, card_id=active_card_id):
                     log.info("task already started or start button unavailable, checking open panel")
                 if self.prs.task_blocked():
-                    # the platform refuses a second task while one is not finished
+                    # Another task is still open in the cabinet; flag cabinet check without sleeping
                     log.warning("the platform holds the task back, another task is still open")
-                    self._refused = True
+                    self._refused = False
+                    self._need_cabinet_check = True
                     self.ledger.record(
                         "skipped", network="instagram", action="follow+like", target=picked,
                         reward=0.0, detail="the platform keeps one task at a time",
@@ -608,11 +605,11 @@ class Engine:
                     self.prs.close_modal()
                     return "skipped"
 
-                # the link and "التحقق من متابعتي" appear a moment after pressing بدء
+                # Wait briefly for either task link/verify OR immediate refusal / next-task button
                 task_started = False
-                deadline = time.time() + 20
+                deadline = time.time() + 14
                 while time.time() < deadline:
-                    steps = self.prs.read_steps(card.get("id", ""))
+                    steps = self.prs.read_steps(active_card_id)
                     if (
                         steps.get("follow_url")
                         or steps.get("post_url")
@@ -622,10 +619,38 @@ class Engine:
                     ):
                         task_started = True
                         break
-                    if self.prs.refusal_message() or self.prs.follow_review_hold():
+                    if (
+                        self.prs.refusal_message()
+                        or self.prs.has_next_button()
+                        or self.prs.follow_review_hold()
+                        or self.prs.task_blocked()
+                    ):
                         break
-                    time.sleep(0.4)
+                    time.sleep(0.25)
+
                 if task_started:
+                    if float(steps.get("remaining_n") or -1) == 0:
+                        log.warning("task %s shows remaining=0, checking for next task right away", picked)
+                        if self.prs.next_task():
+                            active_card_id = ""
+                            nxt_steps = self.prs.read_steps("")
+                            nxt_handle = str(nxt_steps.get("target") or "").lstrip("@")
+                            if nxt_handle:
+                                picked = nxt_handle
+                                target = nxt_handle
+                                self._last_target = nxt_handle
+                            self._refused = False
+                            log.info("trying the next task straight away: %s", picked)
+                            continue
+                        self.prs.cancel_task()
+                        self._refused = False
+                        self.ledger.record(
+                            "skipped", network="instagram", action="follow+like", target=picked,
+                            reward=0.0, detail="no places left for this task",
+                            duration_sec=time.time() - started,
+                        )
+                        self.prs.close_modal()
+                        return "skipped"
                     self._refused = False
                     break
 
@@ -636,52 +661,50 @@ class Engine:
                     self.prs.close_modal()
                     return "follow_review_wait"
 
-                reason = self.prs.refusal_message() or "the task did not start"
-                if not self.prs.refusal_message() and not self.prs.follow_review_hold():
+                if self.prs.limit_state().get("limited"):
+                    self._refused = False
+                    self.prs.close_modal()
+                    return "skipped"
+
+                refusal = self.prs.refusal_message()
+                reason = refusal or "the task did not start"
+                if not refusal and not self.prs.has_next_button():
                     if brain.recover_with_ai(
                         self.prs.page,
                         picked,
                         goal="start_task_and_reveal_link",
                         sequence=["opened_card:%s" % picked, "clicked_start", "no_link_or_verify_visible"],
                     ):
-                        steps = self.prs.read_steps(card.get("id", ""))
+                        steps = self.prs.read_steps(active_card_id)
                         if steps.get("follow_url") or steps.get("post_url") or steps.get("has_ig_link") or self.prs.has_confirm_button():
                             self._refused = False
                             break
-                log.warning("task %s was refused: %s", picked, reason)
-                if attempt >= max_refusals or not self.prs.next_task():
-                    log.warning("no other task to try - skipping %s", picked)
-                    self._refused = True
+
+                log.info("task %s refused (%s) -> clicking 'المهمة التالية' immediately", picked, reason)
+                if not self.prs.next_task():
+                    log.warning("no 'المهمة التالية' button left - staying on tasks without waiting (%s)", picked)
+                    self._refused = False
                     self.ledger.record(
                         "skipped", network="instagram", action="follow+like", target=picked,
                         reward=0.0, detail=reason[:200],
                         duration_sec=time.time() - started,
                     )
                     self.prs.close_modal()
-                    try:
-                        self.prs.open_tasks()
-                    except Exception:  # noqa: BLE001
-                        pass
                     return "skipped"
-                steps = self.prs.read_steps(card.get("id", ""))
+
+                active_card_id = ""
+                steps = self.prs.read_steps("")
                 next_target = str(steps.get("target") or "").lstrip("@")
-                if not next_target or next_target.lower() == picked.lower():
-                    log.warning("the next task could not be read - skipping %s", picked)
-                    self._refused = True
-                    self.ledger.record(
-                        "skipped", network="instagram", action="follow+like", target=picked,
-                        reward=0.0, detail=reason[:200],
-                        duration_sec=time.time() - started,
-                    )
-                    self.prs.close_modal()
-                    try:
-                        self.prs.open_tasks()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    return "skipped"
+                if next_target:
+                    picked = next_target
+                    target = next_target
+                    self._last_target = next_target
                 self._refused = False
-                picked = next_target
-                log.info("trying the next task: %s", picked)
+                log.info("trying the next task straight away: %s", picked)
+            else:
+                self._refused = False
+                self.prs.close_modal()
+                return "skipped"
             reward = float(steps.get("reward") or 0.0) or price_of(card.get("price", ""))
             target = steps.get("target") or target
             log.info(
@@ -692,21 +715,6 @@ class Engine:
                 bool(steps.get("follow_url")),
                 bool(steps.get("post_url")),
             )
-            remaining = float(steps.get("remaining_n") or -1)
-            if remaining == 0:
-                log.warning("task %s has no places left, cancelling it", target)
-                self.prs.cancel_task()
-                self.ledger.record(
-                    "skipped", network="instagram", action="follow+like", target=target,
-                    reward=0.0, detail="no places left for this task",
-                    duration_sec=time.time() - started,
-                )
-                self.prs.close_modal()
-                try:
-                    self.prs.open_tasks()
-                except Exception:  # noqa: BLE001
-                    pass
-                return "skipped"
 
             if self.runner.get("dry_run"):
                 log.info("dry-run: skipping the Instagram actions")
@@ -1473,7 +1481,9 @@ class Engine:
 
             if status in ("done", "completed", "reviewing", "error", "failed", "skipped"):
                 handles = [str(h).lower().lstrip("@") for h in (card.get("handles") or [])]
-                self.done_targets.update(handles)
+                if self._last_target:
+                    handles.append(self._last_target.lower().lstrip("@"))
+                self.done_targets.update(h for h in handles if h)
             self._done = done
             self._errors = errors
             self.write_status(
@@ -1503,7 +1513,7 @@ class Engine:
                 errors = 0
             else:
                 errors += 1
-            if status not in ("completed", "done", "reviewing", "dry_run"):
+            if status in ("error", "failed", "rejected"):
                 self._need_cabinet_check = True
             self._trim_extra_tabs()
             gc.collect()
@@ -1537,6 +1547,8 @@ class Engine:
                 else:
                     self.prs.close_modal()
                 sleep_jitter(0.5, 1.2)
+            elif status == "skipped":
+                self.prs.close_modal()
             else:
                 self.prs.close_modal()
                 sleep_jitter(delay_min, delay_max)

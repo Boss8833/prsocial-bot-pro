@@ -354,7 +354,7 @@ class PRSocial:
                 log.warning("pr.social: the platform says another task is still running")
         log.info("pr.social: start button %s", "clicked" if clicked else "NOT found")
         if clicked:
-            self.page.wait_for_timeout(700)
+            self.page.wait_for_timeout(450)
         return clicked
 
     def read_steps(self, card_id: str = "") -> dict[str, Any]:
@@ -880,38 +880,66 @@ class PRSocial:
     def refusal_message(self) -> str:
         """The reason the platform gives when it refuses to start a task."""
         try:
-            body = re.sub(r"[\u200e\u200f\u2066-\u2069]", " ", self.page.inner_text("body") or "")
+            raw = self.page.inner_text("body") or ""
         except Exception:  # noqa: BLE001
             return ""
+        clean = re.sub(r"[\u064b-\u065f\u0670\u0640\u200e\u200f\u2066-\u2069]", "", raw)
+        clean = re.sub(r"[أإآ]", "ا", clean)
+        clean = normalize_space(clean)
         for pattern in (
-            r"([^ ]{0,40}كل الأماكن محجوزة[^ ]{0,80})",
-            r"([^ ]{0,40}حُجز آخر مكان[^ ]{0,80})",
-            r"([^ ]{0,40}مهمة أخرى قيد التنفيذ[^ ]{0,80})",
-            r"([^ ]{0,40}لا توجد أماكن[^ ]{0,80})",
+            r"([^.]{0,40}كل الاماكن محجوزة[^.]{0,80})",
+            r"([^.]{0,40}جميع الاماكن محجوزة[^.]{0,80})",
+            r"([^.]{0,40}حجز اخر مكان[^.]{0,80})",
+            r"([^.]{0,40}لا توجد اماكن[^.]{0,80})",
+            r"([^.]{0,40}انتهت الاماكن[^.]{0,80})",
+            r"([^.]{0,40}مهمة اخرى قيد التنفيذ[^.]{0,80})",
+            r"([^.]{0,40}(all places.*booked|no places left)[^.]{0,80})",
         ):
-            found = re.search(pattern, body)
+            found = re.search(pattern, clean, re.I)
             if found:
                 return normalize_space(found.group(1))
         return ""
 
-    def next_task(self) -> bool:
-        """Press the "next task" button the platform shows when it refuses.
+    def has_next_button(self) -> bool:
+        """True when the 'المهمة التالية' button is currently visible on screen."""
+        try:
+            if self.page.locator("[data-go='next']").locator("visible=true").count() > 0:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            return (
+                self.page.locator("button, a[role='button'], [role='button']")
+                .filter(has_text=re.compile(r"(المهمة التالية|المهمة التالي|next task)", re.I))
+                .locator("visible=true")
+                .count()
+                > 0
+            )
+        except Exception:  # noqa: BLE001
+            return False
 
-        When the places of a task are gone the platform refuses it and
-        offers the next one instead of wasting the click.
-        """
+    def next_task(self) -> bool:
+        """Press 'المهمة التالية' right away and wait briefly for the next task card to render."""
         btn = find_first(
             self.page,
-            [Spec("role", "button", name=re.compile(r"(المهمة التالية|المهمة التالي|التالية|next task)", re.I))]
-            + [Spec("css", "[data-go='next']")],
-            timeout_ms=6000,
+            [Spec("css", "[data-go='next']")]
+            + [Spec("role", "button", name=re.compile(r"(المهمة التالية|المهمة التالي|التالية|next task)", re.I))],
+            timeout_ms=2500,
         )
         if btn is None:
             return False
-        if not click_safe(btn):
+        if not click_safe(btn, timeout_ms=3000):
             return False
-        self.page.wait_for_timeout(2000)
-        log.info("pr.social: the task was refused, moving to the next one")
+        self.page.wait_for_timeout(350)
+        deadline = time.time() + 1.8
+        while time.time() < deadline:
+            try:
+                if self.has_start_button("") or self.modal_info("").get("found"):
+                    break
+            except Exception:  # noqa: BLE001
+                break
+            self.page.wait_for_timeout(200)
+        log.info("pr.social: moving straight to next task")
         return True
 
     def cancel_task(self) -> bool:
