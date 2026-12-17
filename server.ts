@@ -58,6 +58,34 @@ const supervisor: {
   logBuffer: [],
 };
 
+interface RemoteLoginSnapshot {
+  image: string;
+  url: string;
+  width: number;
+  height: number;
+  cookieCount: number;
+  hasPrSocial: boolean;
+  hasInstagramSession: boolean;
+}
+
+const remoteLogin: {
+  child: ChildProcess | null;
+  snapshot: RemoteLoginSnapshot | null;
+  lastError: string;
+  idleTimer: NodeJS.Timeout | null;
+  queue: Promise<unknown>;
+  stdoutBuf: string;
+  waiter: { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void; timer: NodeJS.Timeout } | null;
+} = {
+  child: null,
+  snapshot: null,
+  lastError: "",
+  idleTimer: null,
+  queue: Promise.resolve(),
+  stdoutBuf: "",
+  waiter: null,
+};
+
 function ensureDirsAndConfig(): void {
   fs.mkdirSync(STATE_DIR, { recursive: true });
   if (!fs.existsSync(CONFIG_PATH) && fs.existsSync(CONFIG_EXAMPLE_PATH)) {
@@ -622,6 +650,198 @@ function getSupervisorState(): SupervisorState {
   };
 }
 
+function resetRemoteIdleTimer(): void {
+  if (remoteLogin.idleTimer) clearTimeout(remoteLogin.idleTimer);
+  remoteLogin.idleTimer = setTimeout(() => {
+    void stopRemoteLogin(true);
+  }, 600_000);
+}
+
+function clearRemoteIdleTimer(): void {
+  if (remoteLogin.idleTimer) {
+    clearTimeout(remoteLogin.idleTimer);
+    remoteLogin.idleTimer = null;
+  }
+}
+
+function sendRemoteCommand(payload: Record<string, unknown>, timeoutMs = 25_000): Promise<Record<string, unknown>> {
+  const run = remoteLogin.queue.then(
+    () =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const proc = remoteLogin.child;
+        if (!proc || !proc.stdin || !proc.stdin.writable) {
+          reject(new Error("جلسة المتصفح الحي غير مفتوحة"));
+          return;
+        }
+        resetRemoteIdleTimer();
+        const timer = setTimeout(() => {
+          if (remoteLogin.waiter?.timer === timer) {
+            remoteLogin.waiter = null;
+          }
+          reject(new Error("انتهت مهلة الاستجابة من المتصفح الحي"));
+        }, timeoutMs);
+        remoteLogin.waiter = { resolve, reject, timer };
+        proc.stdin.write(JSON.stringify(payload) + "\n", "utf8");
+      })
+  );
+  remoteLogin.queue = run.catch(() => {});
+  return run;
+}
+
+async function stopRemoteLogin(save = true): Promise<void> {
+  clearRemoteIdleTimer();
+  const proc = remoteLogin.child;
+  if (!proc) return;
+  try {
+    if (save && proc.stdin?.writable) {
+      await sendRemoteCommand({ cmd: "save_and_close" }, 5000).catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+  if (remoteLogin.child === proc) {
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    const deadline = Date.now() + 3000;
+    while (remoteLogin.child === proc && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    if (remoteLogin.child === proc) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      remoteLogin.child = null;
+    }
+  }
+  clearStaleBrowserLock();
+}
+
+async function waitForSupervisorExit(timeoutMs = 5500): Promise<void> {
+  stopSupervisor();
+  const deadline = Date.now() + timeoutMs;
+  while (supervisor.child && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  if (supervisor.child) {
+    try {
+      supervisor.child.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+    supervisor.child = null;
+    supervisor.pid = null;
+  }
+  clearStaleBrowserLock();
+}
+
+function updateSnapshotFromPayload(res: Record<string, unknown>): void {
+  if (typeof res.image === "string" && res.image.startsWith("data:image/")) {
+    remoteLogin.snapshot = {
+      image: res.image,
+      url: String(res.url || ""),
+      width: Number(res.width || 960),
+      height: Number(res.height || 640),
+      cookieCount: Number(res.cookieCount || 0),
+      hasPrSocial: Boolean(res.hasPrSocial),
+      hasInstagramSession: Boolean(res.hasInstagramSession),
+    };
+  }
+}
+
+async function startRemoteLogin(target: string): Promise<Record<string, unknown>> {
+  const allowedTargets = new Set(["prsocial", "prsocial_login", "instagram", "instagram_login"]);
+  const safeTarget = allowedTargets.has(target) ? target : "prsocial";
+
+  await stopRemoteLogin(true);
+  ensureDirsAndConfig();
+  clearStaleBrowserLock();
+
+  remoteLogin.lastError = "";
+  remoteLogin.stdoutBuf = "";
+  remoteLogin.snapshot = null;
+
+  const args = ["-m", "prbot.remote_login", "--config", CONFIG_PATH, "--target", safeTarget];
+  const proc = spawn("python3", args, {
+    cwd: BOT_DIR,
+    env: {
+      ...process.env,
+      PYTHONPATH: BOT_SRC,
+      PYTHONUNBUFFERED: "1",
+      NODE_OPTIONS: "--max-old-space-size=48",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  remoteLogin.child = proc;
+  appendLogLine(`remote-login: started browser session (pid=${proc.pid ?? "?"} target=${safeTarget})`);
+
+  const readyPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (remoteLogin.waiter?.timer === timer) {
+        remoteLogin.waiter = null;
+      }
+      reject(new Error(remoteLogin.lastError || "تعذر تشغيل متصفح تسجيل الدخول خلال 45 ثانية"));
+    }, 45_000);
+    remoteLogin.waiter = { resolve, reject, timer };
+  });
+
+  proc.stdout?.on("data", (chunk: Buffer) => {
+    remoteLogin.stdoutBuf += chunk.toString("utf8");
+    const lines = remoteLogin.stdoutBuf.split(/\r?\n/);
+    remoteLogin.stdoutBuf = lines.pop() ?? "";
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (parsed && remoteLogin.waiter) {
+        const w = remoteLogin.waiter;
+        remoteLogin.waiter = null;
+        clearTimeout(w.timer);
+        if (parsed.ok === false && !parsed.ready) {
+          w.reject(new Error(String(parsed.error || "خطأ من المتصفح الحي")));
+        } else {
+          updateSnapshotFromPayload(parsed);
+          w.resolve(parsed);
+        }
+      }
+    }
+  });
+
+  proc.stderr?.on("data", (chunk: Buffer) => {
+    const msg = chunk.toString("utf8").trim();
+    if (msg) {
+      remoteLogin.lastError = msg.slice(-300);
+      appendLogLine(`remote-login stderr: ${msg.slice(0, 240)}`);
+    }
+  });
+
+  proc.on("exit", (code) => {
+    if (remoteLogin.child === proc) {
+      remoteLogin.child = null;
+    }
+    clearRemoteIdleTimer();
+    if (remoteLogin.waiter) {
+      const w = remoteLogin.waiter;
+      remoteLogin.waiter = null;
+      clearTimeout(w.timer);
+      w.reject(new Error(remoteLogin.lastError || `أغلق المتصفح الحي (code=${code})`));
+    }
+    appendLogLine(`remote-login: session closed (code=${code})`);
+  });
+
+  resetRemoteIdleTimer();
+  return readyPromise;
+}
+
 // Watchdog every 30s: restarts crashed processes AND force-recovers hung Playwright cycles (>6 min stale status)
 setInterval(() => {
   if (!supervisor.desiredRunning) return;
@@ -1036,6 +1256,144 @@ async function startServer() {
     }
   });
 
+  app.get("/api/session-vault/export", (_req, res) => {
+    try {
+      let list: Array<Record<string, unknown>> = [];
+      if (fs.existsSync(COOKIES_PATH)) {
+        const raw = JSON.parse(fs.readFileSync(COOKIES_PATH, "utf8"));
+        list = Array.isArray(raw) ? raw : Array.isArray(raw?.cookies) ? raw.cookies : [];
+      } else if (fs.existsSync(SESSIONID_PATH)) {
+        const raw = JSON.parse(fs.readFileSync(SESSIONID_PATH, "utf8"));
+        if (Array.isArray(raw)) list = raw;
+      }
+      res.json({
+        ok: true,
+        cookies: list,
+        summary: readCookiesSummary(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : "تعذر قراءة الجلسة" });
+    }
+  });
+
+  app.get("/api/remote-login/status", (_req, res) => {
+    res.json({
+      ok: true,
+      active: Boolean(remoteLogin.child),
+      snapshot: remoteLogin.snapshot,
+      lastError: remoteLogin.lastError,
+      cookies: readCookiesSummary(),
+    });
+  });
+
+  app.post("/api/remote-login/start", async (req, res) => {
+    try {
+      const target = String((req.body as { target?: string })?.target || "prsocial");
+      const wasRunning = Boolean(supervisor.child || supervisor.desiredRunning);
+      if (wasRunning) {
+        await waitForSupervisorExit(5500);
+      }
+      const firstFrame = await startRemoteLogin(target);
+      res.json({
+        ok: true,
+        active: Boolean(remoteLogin.child),
+        pausedBot: wasRunning,
+        snapshot: remoteLogin.snapshot,
+        frame: firstFrame,
+        cookies: readCookiesSummary(),
+      });
+    } catch (err) {
+      await stopRemoteLogin(false).catch(() => {});
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "تعذر فتح المتصفح الحي",
+      });
+    }
+  });
+
+  app.post("/api/remote-login/action", async (req, res) => {
+    try {
+      if (!remoteLogin.child) {
+        res.status(409).json({ error: "جلسة المتصفح الحي غير مفتوحة حالياً" });
+        return;
+      }
+      const body = (req.body || {}) as Record<string, unknown>;
+      const cmd = String(body.cmd || "").trim();
+      const restartBot = Boolean(body.restartBot);
+
+      let payload: Record<string, unknown> = { cmd };
+      if (cmd === "goto") {
+        const target = String(body.target || "prsocial");
+        if (!["prsocial", "prsocial_login", "instagram", "instagram_login"].includes(target)) {
+          res.status(400).json({ error: "وجهة غير صالحة" });
+          return;
+        }
+        payload = { cmd: "goto", target };
+      } else if (cmd === "click") {
+        const x = Number(body.x);
+        const y = Number(body.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          res.status(400).json({ error: "إحداثيات نقر غير صالحة" });
+          return;
+        }
+        payload = { cmd: "click", x: Math.max(0, Math.min(959, x)), y: Math.max(0, Math.min(639, y)) };
+      } else if (cmd === "type") {
+        const text = String(body.text || "");
+        if (!text || text.length > 500) {
+          res.status(400).json({ error: "النص يجب أن يكون بين 1 و 500 حرف" });
+          return;
+        }
+        payload = { cmd: "type", text };
+      } else if (cmd === "key") {
+        const key = String(body.key || "");
+        if (!["Enter", "Backspace", "Tab", "Escape", "ArrowDown", "ArrowUp", "Delete"].includes(key)) {
+          res.status(400).json({ error: "مفتاح غير مدعوم" });
+          return;
+        }
+        payload = { cmd: "key", key };
+      } else if (cmd === "scroll") {
+        const dy = Number(body.dy ?? 300);
+        payload = { cmd: "scroll", dy: Math.max(-1200, Math.min(1200, Number.isFinite(dy) ? dy : 300)) };
+      } else if (cmd === "screenshot" || cmd === "save_and_close" || cmd === "close") {
+        payload = { cmd };
+      } else {
+        res.status(400).json({ error: "أمر متصفح غير معروف" });
+        return;
+      }
+
+      const result = await sendRemoteCommand(payload, cmd === "goto" ? 30_000 : 20_000);
+      if (cmd === "save_and_close" || cmd === "close") {
+        await stopRemoteLogin(false);
+        const cookiesSummary = readCookiesSummary();
+        if (cmd === "save_and_close" && restartBot) {
+          const cfg = getConfigData();
+          if (validateConfig(cfg).length === 0) {
+            startSupervisor(false);
+          }
+        }
+        res.json({
+          ok: true,
+          active: false,
+          closed: true,
+          saved: Number(result.saved || 0),
+          cookies: cookiesSummary,
+          supervisor: getSupervisorState(),
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        active: Boolean(remoteLogin.child),
+        snapshot: remoteLogin.snapshot,
+        cookies: readCookiesSummary(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "فشل تنفيذ الأمر في المتصفح الحي",
+      });
+    }
+  });
+
   app.post("/api/2fa", (req, res) => {
     const code = String((req.body as { code?: string })?.code || "").trim();
     if (!code) {
@@ -1048,16 +1406,19 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post("/api/supervisor/start", (req, res) => {
+  app.post("/api/supervisor/start", async (req, res) => {
     const dryRun = Boolean((req.body as { dryRun?: boolean })?.dryRun);
     const cfg = getConfigData();
     const problems = validateConfig(cfg);
     if (!dryRun && problems.length > 0) {
       res.status(400).json({
-        error: "يرجى استكمال بيانات الدخول أو استيراد الكوكيز أولاً قبل التشغيل الفعلي",
+        error: "يرجى استكمال بيانات الدخول أو تسجيل الدخول المباشر أولاً قبل التشغيل الفعلي",
         problems,
       });
       return;
+    }
+    if (remoteLogin.child) {
+      await stopRemoteLogin(true);
     }
     startSupervisor(dryRun);
     res.json({ ok: true, supervisor: getSupervisorState() });

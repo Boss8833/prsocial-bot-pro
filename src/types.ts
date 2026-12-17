@@ -87,6 +87,24 @@ export interface SequenceAnalysisReport {
   createdAt?: string;
 }
 
+export interface RemoteLoginSnapshot {
+  image: string;
+  url: string;
+  width: number;
+  height: number;
+  cookieCount: number;
+  hasPrSocial: boolean;
+  hasInstagramSession: boolean;
+}
+
+export interface SessionVaultMeta {
+  exists: boolean;
+  cookieCount: number;
+  hasPrSocial: boolean;
+  hasInstagramSession: boolean;
+  updatedAt: string | null;
+}
+
 export interface BotConfig {
   state_dir: string;
   browser: {

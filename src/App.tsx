@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, Settings, Terminal, Play, Square, Cloud, LogOut } from "lucide-react";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import { OperationsView } from "./components/OperationsView";
 import { SettingsView } from "./components/SettingsView";
 import { DiagnosticsView } from "./components/DiagnosticsView";
+import type { RemoteActionPayload } from "./components/RemoteLoginPanel";
 import { auth, signInWithGoogle, signOutUser } from "./firebase";
 import {
   loadCloudSnapshot,
+  loadSessionVaultFromCloud,
   saveSequenceAnalysisToCloud,
+  saveSessionVaultToCloud,
   syncOverviewToCloud,
 } from "./services/cloudSync";
 import type {
@@ -15,7 +18,9 @@ import type {
   LedgerRow,
   LedgerStats,
   OverviewResponse,
+  RemoteLoginSnapshot,
   SequenceAnalysisReport,
+  SessionVaultMeta,
 } from "./types";
 
 type Tab = "operations" | "settings" | "diagnostics";
@@ -31,6 +36,13 @@ export default function App() {
   const [cloudStats, setCloudStats] = useState<LedgerStats | null>(null);
   const [cloudRecent, setCloudRecent] = useState<LedgerRow[]>([]);
   const [latestAnalysis, setLatestAnalysis] = useState<SequenceAnalysisReport | null>(null);
+  const [vaultMeta, setVaultMeta] = useState<SessionVaultMeta | null>(null);
+  const [vaultPin, setVaultPin] = useState("");
+  const [vaultLockedError, setVaultLockedError] = useState(false);
+  const [vaultCheckedUid, setVaultCheckedUid] = useState<string | null>(null);
+  const [remoteActive, setRemoteActive] = useState(false);
+  const [remoteSnapshot, setRemoteSnapshot] = useState<RemoteLoginSnapshot | null>(null);
+  const vaultSyncBusyRef = useRef(false);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -73,17 +85,22 @@ export default function App() {
     if (!authReady || !user?.uid) {
       setCloudStats(null);
       setCloudRecent([]);
+      setVaultMeta(null);
+      setVaultLockedError(false);
+      setVaultCheckedUid(null);
       return;
     }
     let cancelled = false;
-    void loadCloudSnapshot(user.uid).then((snap) => {
-      if (cancelled) return;
-      setCloudStats(snap.stats);
-      setCloudRecent(snap.recent);
-      if (snap.analyses.length > 0) {
-        setLatestAnalysis((prev) => prev || snap.analyses[0]);
-      }
-    });
+    void loadCloudSnapshot(user.uid)
+      .then((snap) => {
+        if (cancelled) return;
+        setCloudStats(snap.stats);
+        setCloudRecent(snap.recent);
+        if (snap.analyses.length > 0) {
+          setLatestAnalysis((prev) => prev || snap.analyses[0]);
+        }
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -91,8 +108,91 @@ export default function App() {
 
   useEffect(() => {
     if (!authReady || !user?.uid || !overview) return;
-    void syncOverviewToCloud(user.uid, overview);
+    void syncOverviewToCloud(user.uid, overview).catch(() => {});
   }, [authReady, user?.uid, overview]);
+
+  const syncLocalCookiesToVault = useCallback(
+    async (force = false) => {
+      if (!authReady || !user?.uid || vaultSyncBusyRef.current) return;
+      vaultSyncBusyRef.current = true;
+      try {
+        const res = await fetch("/api/session-vault/export");
+        if (!res.ok) return;
+        const data = (await res.json()) as { cookies?: Array<Record<string, unknown>> };
+        const list = Array.isArray(data.cookies) ? data.cookies : [];
+        if (list.length === 0) return;
+        const saved = await saveSessionVaultToCloud(user.uid, list, vaultPin, force);
+        if (saved.meta.exists) {
+          setVaultMeta(saved.meta);
+          setVaultLockedError(false);
+        }
+      } catch {
+        // ignore transient vault write error
+      } finally {
+        vaultSyncBusyRef.current = false;
+      }
+    },
+    [authReady, user?.uid, vaultPin]
+  );
+
+  // Initial check: auto-restore cloud SessionVault on fresh/ephemeral Render container before allowing auto-backup
+  useEffect(() => {
+    if (!authReady || !user?.uid || !overview) return;
+    if (vaultCheckedUid === user.uid) return;
+    let cancelled = false;
+    const uid = user.uid;
+    void (async () => {
+      try {
+        const loaded = await loadSessionVaultFromCloud(uid, vaultPin);
+        if (cancelled) return;
+        setVaultMeta(loaded.meta);
+        setVaultLockedError(Boolean(loaded.decryptError));
+        const localMissingOrPartial =
+          !overview.cookies.exists ||
+          (!overview.cookies.hasPrSocial && loaded.meta.hasPrSocial) ||
+          (!overview.cookies.hasInstagramSession && loaded.meta.hasInstagramSession);
+        if (loaded.cookies && loaded.cookies.length > 0 && localMissingOrPartial) {
+          const restoreRes = await fetch("/api/cookies", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode: "json", cookies: loaded.cookies }),
+          });
+          if (restoreRes.ok && !cancelled) {
+            await loadOverview();
+            showNotice("ok", "تم استعادة جلسات PR.SOCIAL وإنستجرام تلقائياً من الخزنة السحابية");
+          }
+        }
+      } catch {
+        // ignore transient vault load errors
+      } finally {
+        if (!cancelled) setVaultCheckedUid(uid);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user?.uid, overview, vaultCheckedUid, vaultPin, loadOverview]);
+
+  // Auto-backup local cookies whenever valid cookies update on server (gated after initial restore check)
+  useEffect(() => {
+    if (!authReady || !user?.uid || !overview) return;
+    if (vaultCheckedUid !== user.uid || vaultLockedError) return;
+    if (!overview.cookies.hasPrSocial && !overview.cookies.hasInstagramSession) return;
+    void syncLocalCookiesToVault(false);
+  }, [authReady, user?.uid, overview, vaultCheckedUid, vaultLockedError, syncLocalCookiesToVault]);
+
+  // Sync remote browser status when opening settings tab
+  useEffect(() => {
+    if (tab !== "settings") return;
+    void fetch("/api/remote-login/status")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!d) return;
+        setRemoteActive(Boolean(d.active));
+        if (d.snapshot) setRemoteSnapshot(d.snapshot as RemoteLoginSnapshot);
+      })
+      .catch(() => {});
+  }, [tab]);
 
   const effectiveOverview = useMemo<OverviewResponse | null>(() => {
     if (!overview) return null;
@@ -180,6 +280,7 @@ export default function App() {
       } else {
         showNotice("ok", "تم تحديث sessionid لإنستجرام وسيلتقطه البوت تلقائياً");
         await loadOverview();
+        await syncLocalCookiesToVault(true);
       }
     } finally {
       setBusyAction(null);
@@ -200,6 +301,7 @@ export default function App() {
       } else {
         showNotice("ok", `تم استيراد ${data.cookies?.count || 0} كوكي بنجاح`);
         await loadOverview();
+        await syncLocalCookiesToVault(true);
       }
     } finally {
       setBusyAction(null);
@@ -225,6 +327,7 @@ export default function App() {
             : "تم حفظ التوكنات في state/cookies.json بنجاح"
         );
         await loadOverview();
+        await syncLocalCookiesToVault(true);
       }
     } finally {
       setBusyAction(null);
@@ -317,6 +420,152 @@ export default function App() {
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const handleSaveVaultNow = async () => {
+    if (!user?.uid) {
+      showNotice("error", "اربط حساب Google أولاً لحفظ الجلسات سحابياً");
+      return;
+    }
+    setBusyAction("vault-save");
+    try {
+      const res = await fetch("/api/session-vault/export");
+      const data = (await res.json()) as { cookies?: Array<Record<string, unknown>>; error?: string };
+      if (!res.ok) {
+        showNotice("error", data.error || "تعذر قراءة الجلسة المحلية");
+        return;
+      }
+      const list = Array.isArray(data.cookies) ? data.cookies : [];
+      if (list.length === 0) {
+        showNotice("error", "لا توجد كوكيز مسجلة حالياً للحفظ في الخزنة");
+        return;
+      }
+      const saved = await saveSessionVaultToCloud(user.uid, list, vaultPin, true);
+      setVaultMeta(saved.meta);
+      setVaultLockedError(false);
+      showNotice("ok", `تم تشفير وحفظ ${saved.meta.cookieCount} كوكي في الخزنة السحابية بنجاح`);
+    } catch (err) {
+      showNotice("error", err instanceof Error ? err.message : "فشل حفظ الخزنة السحابية");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRestoreVaultNow = async () => {
+    if (!user?.uid) {
+      showNotice("error", "اربط حساب Google أولاً للاستعادة من الخزنة");
+      return;
+    }
+    setBusyAction("vault-restore");
+    try {
+      const loaded = await loadSessionVaultFromCloud(user.uid, vaultPin);
+      setVaultMeta(loaded.meta);
+      setVaultLockedError(Boolean(loaded.decryptError));
+      if (loaded.decryptError) {
+        showNotice("error", "رمز الحماية غير مطابق — أدخل الرمز الصحيح لفك تشفير الخزنة");
+        return;
+      }
+      if (!loaded.cookies || loaded.cookies.length === 0) {
+        showNotice("error", "لا توجد جلسات محفوظة في الخزنة السحابية حتى الآن");
+        return;
+      }
+      const res = await fetch("/api/cookies", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "json", cookies: loaded.cookies }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showNotice("error", data.error || "تعذر تطبيق الجلسة المستعادة");
+        return;
+      }
+      await loadOverview();
+      showNotice("ok", `تمت استعادة ${data.cookies?.count || loaded.cookies.length} كوكي وتثبيتها بنجاح`);
+    } catch (err) {
+      showNotice("error", err instanceof Error ? err.message : "تعذر استعادة الجلسة السحابية");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleStartRemoteLogin = useCallback(
+    async (target: "prsocial" | "instagram") => {
+      setBusyAction("remote-start");
+      try {
+        const res = await fetch("/api/remote-login/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showNotice("error", data.error || "تعذر تشغيل متصفح تسجيل الدخول");
+          setRemoteActive(false);
+          return;
+        }
+        setRemoteActive(Boolean(data.active));
+        if (data.snapshot) setRemoteSnapshot(data.snapshot as RemoteLoginSnapshot);
+        if (data.pausedBot) {
+          showNotice("ok", "تم إيقاف البوت مؤقتاً وفتح المتصفح الحي لتسجيل الدخول");
+        }
+        await loadOverview();
+      } catch {
+        showNotice("error", "تعذر الاتصال بمتصفح تسجيل الدخول");
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [loadOverview]
+  );
+
+  const handleRemoteAction = useCallback(
+    async (payload: RemoteActionPayload) => {
+      const isClosing = payload.cmd === "save_and_close" || payload.cmd === "close";
+      const isSilentPoll = payload.cmd === "screenshot";
+      if (!isSilentPoll) {
+        setBusyAction(isClosing ? "remote-save" : "remote-action");
+      }
+      try {
+        const res = await fetch("/api/remote-login/action", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          if (res.status === 409) setRemoteActive(false);
+          if (!isSilentPoll) showNotice("error", data.error || "تعذر تنفيذ الأمر في المتصفح");
+          return;
+        }
+        if (data.closed) {
+          setRemoteActive(false);
+          setRemoteSnapshot(null);
+          await loadOverview();
+          if (payload.cmd === "save_and_close") {
+            await syncLocalCookiesToVault(true);
+            showNotice(
+              "ok",
+              payload.restartBot
+                ? "تم حفظ الجلسات وتشفيرها بالخزنة وإعادة تشغيل البوت 24/7"
+                : "تم حفظ الجلسات وتثبيتها بالخزنة السحابية بنجاح"
+            );
+          }
+          return;
+        }
+        setRemoteActive(Boolean(data.active));
+        if (data.snapshot) setRemoteSnapshot(data.snapshot as RemoteLoginSnapshot);
+      } catch {
+        if (!isSilentPoll) showNotice("error", "انقطع الاتصال مؤقتاً بالمتصفح الحي");
+      } finally {
+        if (!isSilentPoll) setBusyAction(null);
+      }
+    },
+    [loadOverview, syncLocalCookiesToVault]
+  );
+
+  const handleOpenRemoteFromOperations = (target: "prsocial" | "instagram" = "prsocial") => {
+    setTab("settings");
+    void handleStartRemoteLogin(target);
   };
 
   const running = Boolean(effectiveOverview?.supervisor.running);
@@ -482,12 +731,29 @@ export default function App() {
               onSubmitSessionId={handleImportSessionId}
               onSubmit2FA={handleSubmit2FA}
               onNavigateSettings={() => setTab("settings")}
+              onOpenRemoteLogin={handleOpenRemoteFromOperations}
             />
           ) : tab === "settings" ? (
             <SettingsView
               config={config}
               cookies={effectiveOverview.cookies}
+              cloudSignedIn={Boolean(user)}
+              authReady={authReady}
+              vaultMeta={vaultMeta}
+              vaultPin={vaultPin}
+              vaultLockedError={vaultLockedError}
+              remoteActive={remoteActive}
+              remoteSnapshot={remoteSnapshot}
               busyAction={busyAction}
+              onVaultPinChange={(pin) => {
+                setVaultPin(pin);
+                setVaultLockedError(false);
+              }}
+              onCloudSignIn={handleCloudSignIn}
+              onSaveVaultNow={handleSaveVaultNow}
+              onRestoreVaultNow={handleRestoreVaultNow}
+              onStartRemoteLogin={handleStartRemoteLogin}
+              onRemoteAction={handleRemoteAction}
               onSaveConfig={handleSaveConfig}
               onImportCookiesJson={handleImportCookiesJson}
               onImportSessionId={handleImportSessionId}

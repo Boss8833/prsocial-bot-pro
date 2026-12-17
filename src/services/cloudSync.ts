@@ -10,7 +10,13 @@ import {
   where,
 } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../firebase";
-import type { LedgerRow, LedgerStats, OverviewResponse, SequenceAnalysisReport } from "../types";
+import type {
+  LedgerRow,
+  LedgerStats,
+  OverviewResponse,
+  SequenceAnalysisReport,
+  SessionVaultMeta,
+} from "../types";
 
 const TASK_STATUSES = new Set([
   "completed",
@@ -42,6 +48,165 @@ function nonNegNum(val: unknown): number {
 
 const syncedFingerprints = new Map<string, string>();
 let lastSummarySyncAt = 0;
+
+function toBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+function fromBase64(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(b64);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function filterSessionCookies(cookies: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  const relevantDomains = ["pr.social", "instagram.com", "facebook.com"];
+  return cookies.filter((c) => {
+    if (!c || typeof c !== "object" || !c.name || !c.value) return false;
+    const dom = String(c.domain || "").toLowerCase();
+    return relevantDomains.some((d) => dom.includes(d));
+  });
+}
+
+async function deriveVaultKey(
+  uid: string,
+  salt: Uint8Array<ArrayBuffer>,
+  passphrase?: string
+): Promise<CryptoKey> {
+  const enc = new TextEncoder();
+  const material = enc.encode(`${uid}:${(passphrase || "").trim() || "prsocial-cloud-vault-v1"}`);
+  const baseKey = await window.crypto.subtle.importKey("raw", material, "PBKDF2", false, ["deriveKey"]);
+  return window.crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations: 120_000, hash: "SHA-256" },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+export function vaultFingerprint(cookies: Array<Record<string, unknown>>): string {
+  const filtered = filterSessionCookies(cookies);
+  return filtered
+    .map((c) => `${String(c.domain || "")}|${String(c.name || "")}=${String(c.value || "")}`)
+    .sort()
+    .join(";");
+}
+
+export async function saveSessionVaultToCloud(
+  uid: string,
+  rawCookies: Array<Record<string, unknown>>,
+  passphrase?: string,
+  force = false
+): Promise<{ saved: boolean; meta: SessionVaultMeta }> {
+  const filtered = filterSessionCookies(rawCookies);
+  const hasPrSocial = filtered.some((c) => String(c.domain || "").includes("pr.social") && Boolean(c.value));
+  const hasInstagramSession = filtered.some(
+    (c) => String(c.name || "") === "sessionid" && String(c.domain || "").includes("instagram") && Boolean(c.value)
+  );
+  const fp = vaultFingerprint(filtered);
+  if (!force && (!fp || syncedFingerprints.get(`vault:${uid}`) === fp)) {
+    return {
+      saved: false,
+      meta: {
+        exists: Boolean(fp),
+        cookieCount: filtered.length,
+        hasPrSocial,
+        hasInstagramSession,
+        updatedAt: null,
+      },
+    };
+  }
+
+  const salt = window.crypto.getRandomValues(new Uint8Array(16));
+  const iv = window.crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveVaultKey(uid, salt, passphrase);
+  const plainBytes = new TextEncoder().encode(JSON.stringify(filtered));
+  const cipherBuf = await window.crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plainBytes);
+  const ciphertext = toBase64(new Uint8Array(cipherBuf));
+  if (ciphertext.length > 65_000) {
+    throw new Error("حجم بيانات الجلسة يتجاوز الحد المسموح للحفظ السحابي");
+  }
+
+  const vaultPath = `users/${uid}/session_vault/primary`;
+  try {
+    await setDoc(doc(db, "users", uid, "session_vault", "primary"), {
+      ownerId: uid,
+      ciphertext: clampStr(ciphertext, 65_000),
+      iv: clampStr(toBase64(iv), 64),
+      salt: clampStr(toBase64(salt), 64),
+      cookieCount: Math.min(500, filtered.length),
+      hasPrSocial,
+      hasInstagramSession,
+      updatedAt: serverTimestamp(),
+    });
+    syncedFingerprints.set(`vault:${uid}`, fp);
+    return {
+      saved: true,
+      meta: {
+        exists: true,
+        cookieCount: filtered.length,
+        hasPrSocial,
+        hasInstagramSession,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, vaultPath);
+  }
+}
+
+export async function loadSessionVaultFromCloud(
+  uid: string,
+  passphrase?: string
+): Promise<{
+  meta: SessionVaultMeta;
+  cookies: Array<Record<string, unknown>> | null;
+  decryptError?: boolean;
+}> {
+  const vaultPath = `users/${uid}/session_vault/primary`;
+  try {
+    const snap = await getDoc(doc(db, "users", uid, "session_vault", "primary"));
+    if (!snap.exists()) {
+      return {
+        meta: { exists: false, cookieCount: 0, hasPrSocial: false, hasInstagramSession: false, updatedAt: null },
+        cookies: null,
+      };
+    }
+    const d = snap.data();
+    const updatedAt = d.updatedAt?.toDate ? d.updatedAt.toDate().toISOString() : null;
+    const meta: SessionVaultMeta = {
+      exists: true,
+      cookieCount: nonNegNum(d.cookieCount),
+      hasPrSocial: Boolean(d.hasPrSocial),
+      hasInstagramSession: Boolean(d.hasInstagramSession),
+      updatedAt,
+    };
+    try {
+      const salt = fromBase64(String(d.salt || ""));
+      const iv = fromBase64(String(d.iv || ""));
+      const cipher = fromBase64(String(d.ciphertext || ""));
+      const key = await deriveVaultKey(uid, salt, passphrase);
+      const plainBuf = await window.crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
+      const parsed = JSON.parse(new TextDecoder().decode(plainBuf));
+      const cookies = Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [];
+      const fp = vaultFingerprint(cookies);
+      if (fp) syncedFingerprints.set(`vault:${uid}`, fp);
+      return { meta, cookies };
+    } catch {
+      return { meta, cookies: null, decryptError: true };
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, vaultPath);
+  }
+}
 
 export async function loadCloudSnapshot(uid: string): Promise<{
   stats: LedgerStats | null;

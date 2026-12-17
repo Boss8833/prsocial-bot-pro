@@ -55,6 +55,22 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "headline", "rootCause", "nextAction", "stepsOrder", "recommendedCommand", "engineState", "createdAt"]
+    },
+    "SessionVault": {
+      "title": "SessionVault",
+      "description": "AES-GCM encrypted PR.SOCIAL and Instagram session cookie vault persisted per verified user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ciphertext": { "type": "string", "minLength": 1, "maxLength": 65000 },
+        "iv": { "type": "string", "minLength": 8, "maxLength": 64 },
+        "salt": { "type": "string", "minLength": 8, "maxLength": 64 },
+        "cookieCount": { "type": "number" },
+        "hasPrSocial": { "type": "boolean" },
+        "hasInstagramSession": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "ciphertext", "iv", "salt", "cookieCount", "hasPrSocial", "hasInstagramSession", "updatedAt"]
     }
   },
   "firestore": {
@@ -69,6 +85,10 @@
     "/users/{userId}/sequence_analyses/{analysisId}": {
       "schema": { "$ref": "#/entities/SequenceAnalysis" },
       "description": "Stores Gemini task-sequence diagnostic reports saved by the user."
+    },
+    "/users/{userId}/session_vault/{vaultId}": {
+      "schema": { "$ref": "#/entities/SessionVault" },
+      "description": "Stores AES-GCM encrypted PR.SOCIAL and Instagram browser session cookies for automatic cloud recovery."
     }
   }
 }

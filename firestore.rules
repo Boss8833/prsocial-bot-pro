@@ -93,6 +93,25 @@ service cloud.firestore {
         && data.createdAt is timestamp && data.createdAt == request.time;
     }
 
+    function isValidSessionVault(data) {
+      return data.keys().hasAll([
+          'ownerId', 'ciphertext', 'iv', 'salt',
+          'cookieCount', 'hasPrSocial', 'hasInstagramSession', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'ciphertext', 'iv', 'salt',
+          'cookieCount', 'hasPrSocial', 'hasInstagramSession', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 65000
+        && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64
+        && data.salt is string && data.salt.size() >= 8 && data.salt.size() <= 64
+        && data.cookieCount is number && data.cookieCount >= 0 && data.cookieCount <= 500
+        && data.hasPrSocial is bool
+        && data.hasInstagramSession is bool
+        && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
     match /users/{userId}/bot_state/{docId} {
       allow get: if isValidId(userId) && isValidId(docId) && isOwner(userId);
       allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
@@ -127,6 +146,19 @@ service cloud.firestore {
       allow create: if isValidId(userId) && isValidId(analysisId) && isOwner(userId) && isValidSequenceAnalysis(incoming());
       allow update: if false;
       allow delete: if isValidId(userId) && isValidId(analysisId) && isOwner(userId);
+    }
+
+    match /users/{userId}/session_vault/{vaultId} {
+      allow get: if isValidId(userId) && isValidId(vaultId) && isOwner(userId);
+      allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(userId) && isValidId(vaultId) && isOwner(userId) && isValidSessionVault(incoming());
+      allow update: if isValidId(userId) && isValidId(vaultId) && isOwner(userId)
+        && isValidSessionVault(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'ciphertext', 'iv', 'salt', 'cookieCount', 'hasPrSocial', 'hasInstagramSession', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(vaultId) && isOwner(userId);
     }
   }
 }

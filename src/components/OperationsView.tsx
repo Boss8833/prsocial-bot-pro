@@ -13,6 +13,7 @@ interface Props {
   onSubmitSessionId: (sessionId: string) => Promise<void>;
   onSubmit2FA: (code: string) => Promise<void>;
   onNavigateSettings: () => void;
+  onOpenRemoteLogin: (target?: "prsocial" | "instagram") => void;
 }
 
 const STATE_LABELS: Record<string, { label: string; tone: string }> = {
@@ -50,6 +51,7 @@ export function OperationsView({
   onSubmitSessionId,
   onSubmit2FA,
   onNavigateSettings,
+  onOpenRemoteLogin,
 }: Props) {
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
@@ -96,14 +98,23 @@ export function OperationsView({
             </div>
             <p className="text-xs text-amber-800">{configProblems.join(" · ")}</p>
           </div>
-          <button
-            type="button"
-            onClick={onNavigateSettings}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-amber-900 text-white rounded-md hover:bg-amber-800 transition-colors whitespace-nowrap shrink-0"
-          >
-            <span>إعداد الحسابات والكوكيز</span>
-            <ArrowLeft className="w-3.5 h-3.5" />
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onOpenRemoteLogin(cookies.hasPrSocial ? "instagram" : "prsocial")}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-amber-900 text-white rounded-md hover:bg-amber-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <span>تسجيل الدخول الحي الآن</span>
+              <ArrowLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onNavigateSettings}
+              className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium bg-white border border-amber-300 text-amber-900 rounded-md hover:bg-amber-100 transition-colors whitespace-nowrap shrink-0"
+            >
+              <span>الإعدادات</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -158,13 +169,29 @@ export function OperationsView({
         <div className="p-5">
           <div className="text-xs text-slate-500 mb-1">حالة المحرك والجلسات</div>
           <div className={`text-lg font-semibold ${botStateMeta.tone}`}>{botStateMeta.label}</div>
-          <div className="text-xs text-slate-500 mt-2 flex items-center gap-2">
-            <span>إنستجرام:</span>
-            <strong className={status?.instagram === "ok" ? "text-emerald-700" : "text-amber-700"}>
-              {status?.instagram === "ok" ? "متصل" : cookies.hasInstagramSession ? "كوكيز محفوظة" : "بانتظار الجلسة"}
-            </strong>
+          <div className="text-xs text-slate-500 mt-2 flex flex-wrap items-center gap-2">
+            <span>
+              PR:{" "}
+              <strong className={cookies.hasPrSocial ? "text-emerald-700" : "text-amber-700"}>
+                {cookies.hasPrSocial ? "متصل" : "غير مسجل"}
+              </strong>
+            </span>
             <span aria-hidden="true">·</span>
-            <span className="font-mono-tabular">{cookies.count} كوكي</span>
+            <span>
+              إنستجرام:{" "}
+              <strong className={status?.instagram === "ok" ? "text-emerald-700" : "text-amber-700"}>
+                {status?.instagram === "ok" ? "متصل" : cookies.hasInstagramSession ? "محفوظ" : "غير مسجل"}
+              </strong>
+            </span>
+            {(!cookies.hasPrSocial || !cookies.hasInstagramSession || status?.state === "waiting_instagram") && (
+              <button
+                type="button"
+                onClick={() => onOpenRemoteLogin(cookies.hasPrSocial ? "instagram" : "prsocial")}
+                className="text-indigo-700 hover:text-indigo-900 font-semibold underline underline-offset-2"
+              >
+                تسجيل دخول مباشر
+              </button>
+            )}
           </div>
         </div>
       </div>

@@ -1,11 +1,25 @@
 import { useEffect, useState } from "react";
 import { Save, Upload } from "lucide-react";
-import type { BotConfig, CookiesSummary } from "../types";
+import { RemoteLoginPanel, type RemoteActionPayload } from "./RemoteLoginPanel";
+import type { BotConfig, CookiesSummary, RemoteLoginSnapshot, SessionVaultMeta } from "../types";
 
 interface Props {
   config: BotConfig | null;
   cookies: CookiesSummary;
+  cloudSignedIn: boolean;
+  authReady: boolean;
+  vaultMeta: SessionVaultMeta | null;
+  vaultPin: string;
+  vaultLockedError: boolean;
+  remoteActive: boolean;
+  remoteSnapshot: RemoteLoginSnapshot | null;
   busyAction: string | null;
+  onVaultPinChange: (pin: string) => void;
+  onCloudSignIn: () => Promise<void>;
+  onSaveVaultNow: () => Promise<void>;
+  onRestoreVaultNow: () => Promise<void>;
+  onStartRemoteLogin: (target: "prsocial" | "instagram") => Promise<void>;
+  onRemoteAction: (payload: RemoteActionPayload) => Promise<void>;
   onSaveConfig: (next: BotConfig) => Promise<void>;
   onImportCookiesJson: (raw: string) => Promise<void>;
   onImportSessionId: (sid: string) => Promise<void>;
@@ -15,7 +29,20 @@ interface Props {
 export function SettingsView({
   config,
   cookies,
+  cloudSignedIn,
+  authReady,
+  vaultMeta,
+  vaultPin,
+  vaultLockedError,
+  remoteActive,
+  remoteSnapshot,
   busyAction,
+  onVaultPinChange,
+  onCloudSignIn,
+  onSaveVaultNow,
+  onRestoreVaultNow,
+  onStartRemoteLogin,
+  onRemoteAction,
   onSaveConfig,
   onImportCookiesJson,
   onImportSessionId,
@@ -49,6 +76,24 @@ export function SettingsView({
 
   return (
     <div className="space-y-6">
+      <RemoteLoginPanel
+        cookies={cookies}
+        cloudSignedIn={cloudSignedIn}
+        authReady={authReady}
+        vaultMeta={vaultMeta}
+        vaultPin={vaultPin}
+        vaultLockedError={vaultLockedError}
+        busyAction={busyAction}
+        remoteActive={remoteActive}
+        remoteSnapshot={remoteSnapshot}
+        onVaultPinChange={onVaultPinChange}
+        onCloudSignIn={onCloudSignIn}
+        onSaveVaultNow={onSaveVaultNow}
+        onRestoreVaultNow={onRestoreVaultNow}
+        onStartRemoteLogin={onStartRemoteLogin}
+        onRemoteAction={onRemoteAction}
+      />
+
       {/* Config Form */}
       <form
         onSubmit={async (e) => {
