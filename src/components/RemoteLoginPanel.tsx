@@ -80,7 +80,9 @@ export function RemoteLoginPanel({
   const [quickUser, setQuickUser] = useState("");
   const [quickPass, setQuickPass] = useState("");
   const [clickPulse, setClickPulse] = useState<{ xPct: number; yPct: number } | null>(null);
+  const [tapPending, setTapPending] = useState(false);
   const pollBusyRef = useRef(false);
+  const followUpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const textInputRef = useRef<HTMLInputElement | null>(null);
 
   const liveHasPr = remoteActive && remoteSnapshot ? remoteSnapshot.hasPrSocial : cookies.hasPrSocial;
@@ -95,8 +97,11 @@ export function RemoteLoginPanel({
       void onRemoteAction({ cmd: "screenshot" }).finally(() => {
         pollBusyRef.current = false;
       });
-    }, 1000);
-    return () => clearInterval(timer);
+    }, 2500);
+    return () => {
+      clearInterval(timer);
+      if (followUpTimerRef.current) clearTimeout(followUpTimerRef.current);
+    };
   }, [remoteActive, busyAction, onRemoteAction]);
 
   // Sync mask mode when page focus switches between password and normal fields
@@ -127,8 +132,24 @@ export function RemoteLoginPanel({
       xPct: Math.max(0, Math.min(100, relX * 100)),
       yPct: Math.max(0, Math.min(100, relY * 100)),
     });
-    setTimeout(() => setClickPulse(null), 700);
-    await onRemoteAction({ cmd: "click", x, y });
+    setTimeout(() => setClickPulse(null), 650);
+
+    setTapPending(true);
+    try {
+      await onRemoteAction({ cmd: "click", x, y });
+    } finally {
+      setTapPending(false);
+    }
+
+    if (followUpTimerRef.current) clearTimeout(followUpTimerRef.current);
+    followUpTimerRef.current = setTimeout(() => {
+      if (!pollBusyRef.current) {
+        pollBusyRef.current = true;
+        void onRemoteAction({ cmd: "screenshot" }).finally(() => {
+          pollBusyRef.current = false;
+        });
+      }
+    }, 1000);
   };
 
   const handleSendText = async () => {
@@ -385,7 +406,9 @@ export function RemoteLoginPanel({
               {remoteSnapshot?.url || "about:blank"}
             </code>
             <span className="text-slate-400 shrink-0">
-              {remoteSnapshot?.focusedInput
+              {tapPending
+                ? "جاري تنفيذ النقرة..."
+                : remoteSnapshot?.focusedInput
                 ? `حقل نشط (${remoteSnapshot.focusedInputType === "password" ? "كلمة المرور" : "نص"}): اكتب في الشريط بالأسفل`
                 : "انقر على الحقل في الشاشة ليفتح الكيبورد مباشرة"}
             </span>
@@ -399,7 +422,7 @@ export function RemoteLoginPanel({
                   src={remoteSnapshot.image}
                   alt="شاشة متصفح تسجيل الدخول الحي"
                   onClick={handleViewportClick}
-                  className="w-full max-w-[960px] aspect-[3/2] object-contain cursor-crosshair select-none"
+                  className="w-full max-w-[800px] aspect-[10/7] object-contain cursor-crosshair select-none"
                   draggable={false}
                 />
                 {clickPulse && (
@@ -498,7 +521,7 @@ export function RemoteLoginPanel({
                   onClick={handleFillCredentials}
                   className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white rounded-md disabled:opacity-50 whitespace-nowrap"
                 >
-                  <span>{busyAction === "remote-action" ? "جاري التعبئة..." : "ملء في الصفحة الآن"}</span>
+                  <span>{busyAction === "remote-fill" ? "جاري التعبئة..." : "ملء في الصفحة الآن"}</span>
                 </button>
               </div>
             </div>

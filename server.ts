@@ -748,8 +748,8 @@ function updateSnapshotFromPayload(res: Record<string, unknown>): void {
     remoteLogin.snapshot = {
       image: res.image,
       url: String(res.url || ""),
-      width: Number(res.width || 960),
-      height: Number(res.height || 640),
+      width: Number(res.width || 800),
+      height: Number(res.height || 560),
       cookieCount: Number(res.cookieCount || 0),
       hasPrSocial: Boolean(res.hasPrSocial),
       hasInstagramSession: Boolean(res.hasInstagramSession),
@@ -1343,7 +1343,9 @@ async function startServer() {
           res.status(400).json({ error: "إحداثيات نقر غير صالحة" });
           return;
         }
-        payload = { cmd: "click", x: Math.max(0, Math.min(959, x)), y: Math.max(0, Math.min(639, y)) };
+        const maxW = Math.max(799, Number(remoteLogin.snapshot?.width || 800) - 1);
+        const maxH = Math.max(559, Number(remoteLogin.snapshot?.height || 560) - 1);
+        payload = { cmd: "click", x: Math.max(0, Math.min(maxW, x)), y: Math.max(0, Math.min(maxH, y)) };
       } else if (cmd === "type") {
         const text = String(body.text || "");
         if (!text || text.length > 500) {
@@ -1370,6 +1372,15 @@ async function startServer() {
         }
         payload = { cmd: "fill_credentials", username, password };
       } else if (cmd === "screenshot" || cmd === "save_and_close" || cmd === "close") {
+        if (cmd === "screenshot" && remoteLogin.waiter !== null && remoteLogin.snapshot) {
+          res.json({
+            ok: true,
+            active: Boolean(remoteLogin.child),
+            snapshot: remoteLogin.snapshot,
+            cookies: readCookiesSummary(),
+          });
+          return;
+        }
         payload = { cmd };
       } else {
         res.status(400).json({ error: "أمر متصفح غير معروف" });

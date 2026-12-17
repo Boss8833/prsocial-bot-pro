@@ -25,8 +25,8 @@ from .browser import (
 )
 from .config import load_config
 
-VIEWPORT_W = 960
-VIEWPORT_H = 640
+VIEWPORT_W = 800
+VIEWPORT_H = 560
 ALLOWED_KEYS = frozenset({"Enter", "Backspace", "Tab", "Escape", "ArrowDown", "ArrowUp", "Delete"})
 
 
@@ -133,7 +133,7 @@ def _inspect_inputs(page) -> dict[str, Any]:
 
 
 def _snap_payload(page, context) -> dict[str, Any]:
-    raw = page.screenshot(type="jpeg", quality=68, full_page=False)
+    raw = page.screenshot(type="jpeg", quality=50, full_page=False, animations="disabled")
     flags = _cookie_flags(context)
     inputs_meta = _inspect_inputs(page)
     return {
@@ -176,13 +176,12 @@ def main(argv: list[str] | None = None) -> int:
         "--disable-sync",
         "--disable-default-apps",
         "--mute-audio",
-        "--disable-site-isolation-trials",
-        "--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,MediaRouter,OptimizationHints,AudioServiceOutOfProcess",
-        "--renderer-process-limit=1",
-        "--js-flags=--max-old-space-size=64",
-        "--disk-cache-size=1",
-        "--aggressive-cache-discard",
+        "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,AudioServiceOutOfProcess",
+        "--js-flags=--max-old-space-size=160",
         "--disable-blink-features=AutomationControlled",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
         "--no-first-run",
         "--no-default-browser-check",
         "--password-store=basic",
@@ -205,6 +204,37 @@ def main(argv: list[str] | None = None) -> int:
     )
     context.set_default_timeout(20000)
     _harden(context)
+
+    def _remote_route(route):
+        req = route.request
+        rtype = req.resource_type
+        url = (req.url or "").lower()
+        if rtype in ("media", "texttrack", "manifest"):
+            return route.abort()
+        if any(
+            t in url
+            for t in (
+                "googletagmanager.com",
+                "google-analytics.com",
+                "doubleclick.net",
+                "connect.facebook.net/signals",
+                "facebook.com/tr/",
+                "logging_client_events",
+                "instagram.com/logging/",
+                "graph.instagram.com/logging",
+                "sentry.io",
+                "/ajax/bz",
+                "/falco",
+            )
+        ):
+            return route.abort()
+        return route.continue_()
+
+    try:
+        context.route("**/*", _remote_route)
+    except Exception:  # noqa: BLE001
+        pass
+
     seed_cookies(context, cookies_file, mode=str(bcfg.get("seed_mode") or "missing_only"))
 
     page = context.pages[0] if context.pages else context.new_page()
@@ -298,15 +328,16 @@ def main(argv: list[str] | None = None) -> int:
                 elif cmd == "click":
                     x = max(0.0, min(float(VIEWPORT_W - 1), float(req.get("x", 0))))
                     y = max(0.0, min(float(VIEWPORT_H - 1), float(req.get("y", 0))))
-                    cur.mouse.click(x, y)
-                    cur.wait_for_timeout(350)
+                    cur.mouse.move(x, y, steps=3)
+                    cur.mouse.click(x, y, delay=45)
+                    cur.wait_for_timeout(160)
                     _maybe_save_on_change()
                     _emit(_snap_payload(_active_page(), context))
                 elif cmd == "type":
                     text = str(req.get("text") or "")[:500]
                     if text:
-                        cur.keyboard.type(text, delay=20)
-                        cur.wait_for_timeout(200)
+                        cur.keyboard.type(text, delay=8)
+                        cur.wait_for_timeout(100)
                     _emit(_snap_payload(_active_page(), context))
                 elif cmd == "key":
                     key = str(req.get("key") or "")
@@ -314,13 +345,13 @@ def main(argv: list[str] | None = None) -> int:
                         _emit({"ok": False, "error": "unsupported key"})
                         continue
                     cur.keyboard.press(key)
-                    cur.wait_for_timeout(250)
+                    cur.wait_for_timeout(150)
                     _maybe_save_on_change()
                     _emit(_snap_payload(_active_page(), context))
                 elif cmd == "scroll":
                     dy = max(-1200, min(1200, int(req.get("dy", 300))))
                     cur.mouse.wheel(0, dy)
-                    cur.wait_for_timeout(200)
+                    cur.wait_for_timeout(120)
                     _emit(_snap_payload(_active_page(), context))
                 elif cmd == "fill_credentials":
                     user_val = str(req.get("username") or "")[:200]
@@ -334,14 +365,14 @@ def main(argv: list[str] | None = None) -> int:
                         if user_loc.count() > 0:
                             user_loc.click()
                             user_loc.fill("")
-                            cur.keyboard.type(user_val, delay=15)
+                            cur.keyboard.type(user_val, delay=8)
                     if pass_val:
                         pass_loc = cur.locator('input[type="password"]:visible').first
                         if pass_loc.count() > 0:
                             pass_loc.click()
                             pass_loc.fill("")
-                            cur.keyboard.type(pass_val, delay=15)
-                    cur.wait_for_timeout(250)
+                            cur.keyboard.type(pass_val, delay=8)
+                    cur.wait_for_timeout(180)
                     _maybe_save_on_change()
                     _emit(_snap_payload(_active_page(), context))
                 elif cmd == "screenshot":
