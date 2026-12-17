@@ -14,16 +14,20 @@ import signal
 import sys
 from typing import Any
 
+from .auth import _dismiss_ig_cookies, _robot_button, _robot_passed, _submit
 from .browser import (
+    CHROMIUM_CANDIDATES,
     DEFAULT_UA,
     _clear_stale_lock,
-    _harden,
+    _pick_first_existing,
     find_chromium,
     proxy_options,
     save_cookies,
     seed_cookies,
 )
 from .config import load_config
+from .locators import click_safe
+from .turnstile import solve_turnstile
 
 VIEWPORT_W = 800
 VIEWPORT_H = 560
@@ -164,13 +168,20 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault("NODE_OPTIONS", "--max-old-space-size=64")
     from playwright.sync_api import sync_playwright
 
+    def _harden_remote(ctx) -> None:
+        try:
+            ctx.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     bcfg = cfg.get("browser", {}) or {}
-    executable = bcfg.get("executable_path") or find_chromium(headless=True)
-    launch_args = [
+    full_chrome = bcfg.get("executable_path") or _pick_first_existing(CHROMIUM_CANDIDATES)
+    fallback_chrome = find_chromium(headless=True)
+    common_args = [
         "--no-sandbox",
         "--disable-dev-shm-usage",
-        "--disable-gpu",
-        "--disable-software-rasterizer",
         "--disable-extensions",
         "--disable-background-networking",
         "--disable-sync",
@@ -187,14 +198,19 @@ def main(argv: list[str] | None = None) -> int:
         "--password-store=basic",
         "--no-zygote",
     ]
+    webgl_args = [
+        "--headless=new",
+        "--enable-webgl",
+        "--use-gl=angle",
+        "--use-angle=swiftshader",
+        "--enable-unsafe-swiftshader",
+    ]
 
     _clear_stale_lock(profile_dir)
     pw = sync_playwright().start()
-    context = pw.chromium.launch_persistent_context(
+    launch_kwargs = dict(
         user_data_dir=profile_dir,
         headless=True,
-        executable_path=executable,
-        args=launch_args,
         viewport={"width": VIEWPORT_W, "height": VIEWPORT_H},
         user_agent=bcfg.get("user_agent") or DEFAULT_UA,
         locale=bcfg.get("locale") or "ar",
@@ -202,8 +218,24 @@ def main(argv: list[str] | None = None) -> int:
         proxy=proxy_options(bcfg.get("proxy", "")),
         ignore_https_errors=True,
     )
+    try:
+        if full_chrome:
+            context = pw.chromium.launch_persistent_context(
+                executable_path=full_chrome,
+                args=common_args + webgl_args,
+                **launch_kwargs,
+            )
+        else:
+            raise RuntimeError("full chrome not found")
+    except Exception:  # noqa: BLE001
+        _clear_stale_lock(profile_dir)
+        context = pw.chromium.launch_persistent_context(
+            executable_path=fallback_chrome,
+            args=common_args + ["--disable-gpu", "--disable-software-rasterizer"],
+            **launch_kwargs,
+        )
     context.set_default_timeout(20000)
-    _harden(context)
+    _harden_remote(context)
 
     def _remote_route(route):
         req = route.request
@@ -291,6 +323,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("unsupported target")
         cur.goto(url, wait_until="domcontentloaded")
         cur.wait_for_timeout(900)
+        if target_name.startswith("instagram"):
+            _dismiss_ig_cookies(cur)
 
     stopping = False
 
@@ -356,6 +390,7 @@ def main(argv: list[str] | None = None) -> int:
                 elif cmd == "fill_credentials":
                     user_val = str(req.get("username") or "")[:200]
                     pass_val = str(req.get("password") or "")[:200]
+                    auto_login = bool(req.get("autoLogin"))
                     if user_val:
                         user_loc = cur.locator(
                             'input[type="email"]:visible, input[name*="mail" i]:visible, '
@@ -372,7 +407,30 @@ def main(argv: list[str] | None = None) -> int:
                             pass_loc.click()
                             pass_loc.fill("")
                             cur.keyboard.type(pass_val, delay=8)
-                    cur.wait_for_timeout(180)
+                    if auto_login:
+                        btn = _robot_button(cur)
+                        if btn is not None:
+                            click_safe(btn)
+                            cur.wait_for_timeout(900)
+                        if not _robot_passed(cur):
+                            solve_turnstile(cur, attempts=2)
+                        if _robot_passed(cur) or not _robot_button(cur):
+                            _submit(cur, ["Sign in", "تسجيل الدخول", "دخول", "Log in"])
+                            cur.wait_for_timeout(1600)
+                    else:
+                        cur.wait_for_timeout(180)
+                    _maybe_save_on_change()
+                    _emit(_snap_payload(_active_page(), context))
+                elif cmd == "solve_robot":
+                    if not _robot_passed(cur):
+                        btn = _robot_button(cur)
+                        if btn is not None:
+                            click_safe(btn)
+                            cur.wait_for_timeout(900)
+                        solve_turnstile(cur, attempts=2)
+                    if bool(req.get("submit")) and _robot_passed(cur):
+                        _submit(cur, ["Sign in", "تسجيل الدخول", "دخول", "Log in"])
+                        cur.wait_for_timeout(1600)
                     _maybe_save_on_change()
                     _emit(_snap_payload(_active_page(), context))
                 elif cmd == "screenshot":

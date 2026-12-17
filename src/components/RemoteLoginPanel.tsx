@@ -26,6 +26,7 @@ export interface RemoteActionPayload {
     | "key"
     | "scroll"
     | "fill_credentials"
+    | "solve_robot"
     | "screenshot"
     | "save_and_close"
     | "close";
@@ -35,6 +36,8 @@ export interface RemoteActionPayload {
   text?: string;
   username?: string;
   password?: string;
+  autoLogin?: boolean;
+  submit?: boolean;
   key?: "Enter" | "Backspace" | "Tab" | "Escape" | "ArrowDown" | "ArrowUp" | "Delete";
   dy?: number;
   restartBot?: boolean;
@@ -159,13 +162,13 @@ export function RemoteLoginPanel({
     await onRemoteAction({ cmd: "type", text: value });
   };
 
-  const handleFillCredentials = async () => {
+  const handleFillCredentials = async (autoLogin = false) => {
     const username = quickUser.trim();
     const password = quickPass;
     if ((!username && !password) || busyAction !== null) return;
     setQuickUser("");
     setQuickPass("");
-    await onRemoteAction({ cmd: "fill_credentials", username, password });
+    await onRemoteAction({ cmd: "fill_credentials", username, password, autoLogin });
   };
 
   return (
@@ -376,6 +379,16 @@ export function RemoteLoginPanel({
               >
                 ↓
               </button>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => onRemoteAction({ cmd: "solve_robot", submit: false })}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-amber-600 hover:bg-amber-500 rounded text-white disabled:opacity-50"
+                title="محاولة حل تحقق Cloudflare تلقائياً"
+              >
+                <ShieldCheck className="w-3 h-3" />
+                <span>{busyAction === "remote-robot" ? "جاري التحقق..." : "حل أنا لست روبوتاً"}</span>
+              </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -496,7 +509,7 @@ export function RemoteLoginPanel({
               <div className="text-[11px] text-slate-300 font-medium">
                 تعبئة سريعة لحقول تسجيل الدخول (يكتب الإيميل وكلمة السر في الصفحة بضغطة واحدة):
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
                 <input
                   type="text"
                   dir="ltr"
@@ -518,12 +531,23 @@ export function RemoteLoginPanel({
                 <button
                   type="button"
                   disabled={(!quickUser.trim() && !quickPass) || busyAction !== null}
-                  onClick={handleFillCredentials}
+                  onClick={() => handleFillCredentials(false)}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-white rounded-md disabled:opacity-50 whitespace-nowrap"
+                >
+                  <span>{busyAction === "remote-fill" ? "جاري التعبئة..." : "ملء الحقول فقط"}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={(!quickUser.trim() && !quickPass) || busyAction !== null}
+                  onClick={() => handleFillCredentials(true)}
                   className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white rounded-md disabled:opacity-50 whitespace-nowrap"
                 >
-                  <span>{busyAction === "remote-fill" ? "جاري التعبئة..." : "ملء في الصفحة الآن"}</span>
+                  <span>{busyAction === "remote-fill" ? "جاري الدخول..." : "تعبئة + تحقق + دخول"}</span>
                 </button>
               </div>
+              <p className="text-[11px] text-slate-400">
+                ملاحظة: إذا رفضت حماية Cloudflare عنوان السيرفر عند دخول PR.SOCIAL، سجّل دخولك من متصفح هاتفك والصق قيمة التوكن في خانة التوكنات بالأسفل ليتم تثبيتها سحابياً فوراً.
+              </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5 text-[11px]">

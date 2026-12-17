@@ -521,11 +521,18 @@ export default function App() {
   const handleRemoteAction = useCallback(
     async (payload: RemoteActionPayload) => {
       const isClosing = payload.cmd === "save_and_close" || payload.cmd === "close";
-      const isBlocking = isClosing || payload.cmd === "goto" || payload.cmd === "fill_credentials";
+      const isBlocking =
+        isClosing || payload.cmd === "goto" || payload.cmd === "fill_credentials" || payload.cmd === "solve_robot";
       const isSilentPoll = payload.cmd === "screenshot";
       if (isBlocking) {
         setBusyAction(
-          isClosing ? "remote-save" : payload.cmd === "fill_credentials" ? "remote-fill" : "remote-nav"
+          isClosing
+            ? "remote-save"
+            : payload.cmd === "fill_credentials"
+              ? "remote-fill"
+              : payload.cmd === "solve_robot"
+                ? "remote-robot"
+                : "remote-nav"
         );
       }
       try {

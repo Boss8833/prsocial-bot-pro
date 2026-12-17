@@ -1370,7 +1370,9 @@ async function startServer() {
           res.status(400).json({ error: "أدخل البريد/اسم المستخدم أو كلمة المرور أولاً" });
           return;
         }
-        payload = { cmd: "fill_credentials", username, password };
+        payload = { cmd: "fill_credentials", username, password, autoLogin: Boolean(body.autoLogin) };
+      } else if (cmd === "solve_robot") {
+        payload = { cmd: "solve_robot", submit: Boolean(body.submit) };
       } else if (cmd === "screenshot" || cmd === "save_and_close" || cmd === "close") {
         if (cmd === "screenshot" && remoteLogin.waiter !== null && remoteLogin.snapshot) {
           res.json({
@@ -1387,7 +1389,13 @@ async function startServer() {
         return;
       }
 
-      const result = await sendRemoteCommand(payload, cmd === "goto" ? 30_000 : 20_000);
+      const cmdTimeout =
+        cmd === "solve_robot" || (cmd === "fill_credentials" && Boolean(body.autoLogin))
+          ? 45_000
+          : cmd === "goto"
+            ? 30_000
+            : 20_000;
+      const result = await sendRemoteCommand(payload, cmdTimeout);
       if (cmd === "save_and_close" || cmd === "close") {
         await stopRemoteLogin(false);
         const cookiesSummary = readCookiesSummary();
