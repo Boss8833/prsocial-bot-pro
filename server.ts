@@ -66,6 +66,10 @@ interface RemoteLoginSnapshot {
   cookieCount: number;
   hasPrSocial: boolean;
   hasInstagramSession: boolean;
+  inputRects?: Array<Record<string, unknown>>;
+  focusedInput?: boolean;
+  focusedInputType?: string;
+  focusedInputLabel?: string;
 }
 
 const remoteLogin: {
@@ -749,6 +753,10 @@ function updateSnapshotFromPayload(res: Record<string, unknown>): void {
       cookieCount: Number(res.cookieCount || 0),
       hasPrSocial: Boolean(res.hasPrSocial),
       hasInstagramSession: Boolean(res.hasInstagramSession),
+      inputRects: Array.isArray(res.inputRects) ? (res.inputRects as Array<Record<string, unknown>>) : [],
+      focusedInput: Boolean(res.focusedInput),
+      focusedInputType: String(res.focusedInputType || ""),
+      focusedInputLabel: String(res.focusedInputLabel || ""),
     };
   }
 }
@@ -1353,6 +1361,14 @@ async function startServer() {
       } else if (cmd === "scroll") {
         const dy = Number(body.dy ?? 300);
         payload = { cmd: "scroll", dy: Math.max(-1200, Math.min(1200, Number.isFinite(dy) ? dy : 300)) };
+      } else if (cmd === "fill_credentials") {
+        const username = String(body.username || "").slice(0, 200);
+        const password = String(body.password || "").slice(0, 200);
+        if (!username && !password) {
+          res.status(400).json({ error: "أدخل البريد/اسم المستخدم أو كلمة المرور أولاً" });
+          return;
+        }
+        payload = { cmd: "fill_credentials", username, password };
       } else if (cmd === "screenshot" || cmd === "save_and_close" || cmd === "close") {
         payload = { cmd };
       } else {

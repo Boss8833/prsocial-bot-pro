@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   Globe,
+  Keyboard,
   KeyRound,
   Lock,
   Monitor,
@@ -18,11 +19,22 @@ import {
 import type { CookiesSummary, RemoteLoginSnapshot, SessionVaultMeta } from "../types";
 
 export interface RemoteActionPayload {
-  cmd: "goto" | "click" | "type" | "key" | "scroll" | "screenshot" | "save_and_close" | "close";
+  cmd:
+    | "goto"
+    | "click"
+    | "type"
+    | "key"
+    | "scroll"
+    | "fill_credentials"
+    | "screenshot"
+    | "save_and_close"
+    | "close";
   target?: "prsocial" | "prsocial_login" | "instagram" | "instagram_login";
   x?: number;
   y?: number;
   text?: string;
+  username?: string;
+  password?: string;
   key?: "Enter" | "Backspace" | "Tab" | "Escape" | "ArrowDown" | "ArrowUp" | "Delete";
   dy?: number;
   restartBot?: boolean;
@@ -64,9 +76,12 @@ export function RemoteLoginPanel({
   onRemoteAction,
 }: Props) {
   const [typedText, setTypedText] = useState("");
-  const [maskInput, setMaskInput] = useState(true);
+  const [maskInput, setMaskInput] = useState(false);
+  const [quickUser, setQuickUser] = useState("");
+  const [quickPass, setQuickPass] = useState("");
   const [clickPulse, setClickPulse] = useState<{ xPct: number; yPct: number } | null>(null);
   const pollBusyRef = useRef(false);
+  const textInputRef = useRef<HTMLInputElement | null>(null);
 
   const liveHasPr = remoteActive && remoteSnapshot ? remoteSnapshot.hasPrSocial : cookies.hasPrSocial;
   const liveHasIg = remoteActive && remoteSnapshot ? remoteSnapshot.hasInstagramSession : cookies.hasInstagramSession;
@@ -84,6 +99,12 @@ export function RemoteLoginPanel({
     return () => clearInterval(timer);
   }, [remoteActive, busyAction, onRemoteAction]);
 
+  // Sync mask mode when page focus switches between password and normal fields
+  useEffect(() => {
+    if (!remoteSnapshot?.focusedInput) return;
+    setMaskInput(remoteSnapshot.focusedInputType === "password");
+  }, [remoteSnapshot?.focusedInput, remoteSnapshot?.focusedInputType]);
+
   const handleViewportClick = async (e: MouseEvent<HTMLImageElement>) => {
     if (!remoteSnapshot || busyAction !== null) return;
     const rect = e.currentTarget.getBoundingClientRect();
@@ -91,6 +112,17 @@ export function RemoteLoginPanel({
     const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
     const x = Math.max(0, Math.min(remoteSnapshot.width - 1, Math.round(relX * remoteSnapshot.width)));
     const y = Math.max(0, Math.min(remoteSnapshot.height - 1, Math.round(relY * remoteSnapshot.height)));
+
+    // Open mobile virtual keyboard synchronously inside the tap gesture when hitting a text/password field
+    const pad = 12;
+    const hitInput = (remoteSnapshot.inputRects || []).find(
+      (r) => x >= r.x - pad && x <= r.x + r.w + pad && y >= r.y - pad && y <= r.y + r.h + pad
+    );
+    if (hitInput) {
+      setMaskInput(hitInput.type === "password");
+      textInputRef.current?.focus();
+    }
+
     setClickPulse({
       xPct: Math.max(0, Math.min(100, relX * 100)),
       yPct: Math.max(0, Math.min(100, relY * 100)),
@@ -104,6 +136,15 @@ export function RemoteLoginPanel({
     if (!value || busyAction !== null) return;
     setTypedText("");
     await onRemoteAction({ cmd: "type", text: value });
+  };
+
+  const handleFillCredentials = async () => {
+    const username = quickUser.trim();
+    const password = quickPass;
+    if ((!username && !password) || busyAction !== null) return;
+    setQuickUser("");
+    setQuickPass("");
+    await onRemoteAction({ cmd: "fill_credentials", username, password });
   };
 
   return (
@@ -339,11 +380,15 @@ export function RemoteLoginPanel({
           </div>
 
           {/* URL Strip */}
-          <div className="bg-slate-900/80 px-3 py-1.5 border-b border-slate-800 flex items-center justify-between gap-2 text-[11px] text-slate-300">
+          <div className="bg-slate-900/80 px-3 py-1.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
             <code dir="ltr" className="truncate font-mono-tabular">
               {remoteSnapshot?.url || "about:blank"}
             </code>
-            <span className="text-slate-400 shrink-0">انقر مباشرة على الحقول أو الأزرار في الشاشة</span>
+            <span className="text-slate-400 shrink-0">
+              {remoteSnapshot?.focusedInput
+                ? `حقل نشط (${remoteSnapshot.focusedInputType === "password" ? "كلمة المرور" : "نص"}): اكتب في الشريط بالأسفل`
+                : "انقر على الحقل في الشاشة ليفتح الكيبورد مباشرة"}
+            </span>
           </div>
 
           {/* Interactive Browser Screenshot */}
@@ -370,10 +415,11 @@ export function RemoteLoginPanel({
           </div>
 
           {/* Keyboard / Text Input Controls */}
-          <div className="bg-slate-900 p-3 border-t border-slate-800 space-y-2">
+          <div className="bg-slate-900 p-3 border-t border-slate-800 space-y-3">
             <div className="flex flex-col sm:flex-row gap-2">
               <div className="relative flex-1 min-w-0">
                 <input
+                  ref={textInputRef}
                   type={maskInput ? "password" : "text"}
                   dir="ltr"
                   value={typedText}
@@ -384,8 +430,12 @@ export function RemoteLoginPanel({
                       void handleSendText();
                     }
                   }}
-                  placeholder="انقر على حقل الكتابة في الشاشة ثم اكتب النص هنا واضغط إرسال..."
-                  className="w-full pr-3 pl-9 py-2 text-xs bg-slate-950 text-white border border-slate-700 rounded-md font-mono-tabular focus:outline-none focus:border-slate-400"
+                  placeholder={
+                    remoteSnapshot?.focusedInput
+                      ? `اكتب ${remoteSnapshot.focusedInputType === "password" ? "كلمة المرور" : "البريد أو النص"} ثم اضغط إرسال...`
+                      : "انقر على حقل الكتابة في الشاشة ثم اكتب النص هنا واضغط إرسال..."
+                  }
+                  className="w-full pr-3 pl-9 py-2 text-xs bg-slate-950 text-white border border-slate-700 rounded-md font-mono-tabular focus:outline-none focus:border-emerald-400"
                 />
                 <button
                   type="button"
@@ -396,15 +446,61 @@ export function RemoteLoginPanel({
                   {maskInput ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
                 </button>
               </div>
-              <button
-                type="button"
-                disabled={!typedText || busyAction !== null}
-                onClick={handleSendText}
-                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-md disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>إرسال النص</span>
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => textInputRef.current?.focus()}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md whitespace-nowrap"
+                  title="إظهار الكيبورد"
+                >
+                  <Keyboard className="w-3.5 h-3.5" />
+                  <span>الكيبورد</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!typedText || busyAction !== null}
+                  onClick={handleSendText}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-md disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>إرسال النص</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Mobile-first Quick Fill for Email/Username + Password */}
+            <div className="pt-2 border-t border-slate-800 space-y-2">
+              <div className="text-[11px] text-slate-300 font-medium">
+                تعبئة سريعة لحقول تسجيل الدخول (يكتب الإيميل وكلمة السر في الصفحة بضغطة واحدة):
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  type="text"
+                  dir="ltr"
+                  autoComplete="username"
+                  value={quickUser}
+                  onChange={(e) => setQuickUser(e.target.value)}
+                  placeholder="البريد الإلكتروني أو اسم المستخدم"
+                  className="px-3 py-1.5 text-xs bg-slate-950 text-white border border-slate-700 rounded-md font-mono-tabular focus:outline-none focus:border-slate-400"
+                />
+                <input
+                  type="password"
+                  dir="ltr"
+                  autoComplete="current-password"
+                  value={quickPass}
+                  onChange={(e) => setQuickPass(e.target.value)}
+                  placeholder="كلمة المرور"
+                  className="px-3 py-1.5 text-xs bg-slate-950 text-white border border-slate-700 rounded-md font-mono-tabular focus:outline-none focus:border-slate-400"
+                />
+                <button
+                  type="button"
+                  disabled={(!quickUser.trim() && !quickPass) || busyAction !== null}
+                  onClick={handleFillCredentials}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white rounded-md disabled:opacity-50 whitespace-nowrap"
+                >
+                  <span>{busyAction === "remote-action" ? "جاري التعبئة..." : "ملء في الصفحة الآن"}</span>
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5 text-[11px]">

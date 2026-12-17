@@ -87,6 +87,14 @@ export interface SequenceAnalysisReport {
   createdAt?: string;
 }
 
+export interface RemoteInputRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  type: "password" | "email" | "text" | string;
+}
+
 export interface RemoteLoginSnapshot {
   image: string;
   url: string;
@@ -95,6 +103,10 @@ export interface RemoteLoginSnapshot {
   cookieCount: number;
   hasPrSocial: boolean;
   hasInstagramSession: boolean;
+  inputRects?: RemoteInputRect[];
+  focusedInput?: boolean;
+  focusedInputType?: string;
+  focusedInputLabel?: string;
 }
 
 export interface SessionVaultMeta {

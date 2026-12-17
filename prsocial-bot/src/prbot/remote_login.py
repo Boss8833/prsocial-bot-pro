@@ -43,7 +43,13 @@ def _cookie_flags(context) -> dict[str, Any]:
         cookies = context.cookies()
     except Exception:  # noqa: BLE001
         cookies = []
-    has_pr = any("pr.social" in str(c.get("domain") or "") and bool(c.get("value")) for c in cookies)
+    ignored_pr = {"cf_clearance", "__cf_bm", "XSRF-TOKEN", "__cfruid", "_cfuvid"}
+    has_pr = any(
+        "pr.social" in str(c.get("domain") or "")
+        and bool(c.get("value"))
+        and (str(c.get("name") or "") == "token" or str(c.get("name") or "") not in ignored_pr)
+        for c in cookies
+    )
     has_ig = any(
         str(c.get("name") or "") == "sessionid"
         and "instagram" in str(c.get("domain") or "")
@@ -57,9 +63,79 @@ def _cookie_flags(context) -> dict[str, Any]:
     }
 
 
+def _inspect_inputs(page) -> dict[str, Any]:
+    try:
+        data = page.evaluate(
+            """() => {
+              const isVisible = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 12 && r.height > 12;
+              };
+              const kindOf = (el) => {
+                const tag = (el.tagName || '').toLowerCase();
+                if (tag === 'textarea' || el.isContentEditable) return 'text';
+                const t = (el.getAttribute('type') || 'text').toLowerCase();
+                if (t === 'password') return 'password';
+                if (t === 'email') return 'email';
+                return 'text';
+              };
+              const nodes = Array.from(document.querySelectorAll(
+                'input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=submit]):not([type=button]):not([type=file]), textarea, [contenteditable="true"]'
+              ));
+              const inputRects = [];
+              for (const el of nodes) {
+                if (!isVisible(el)) continue;
+                const r = el.getBoundingClientRect();
+                inputRects.push({
+                  x: Math.round(r.left),
+                  y: Math.round(r.top),
+                  w: Math.round(r.width),
+                  h: Math.round(r.height),
+                  type: kindOf(el),
+                });
+                if (inputRects.length >= 12) break;
+              }
+              const active = document.activeElement;
+              const nonTextTypes = new Set(['hidden', 'checkbox', 'radio', 'submit', 'button', 'file']);
+              let focusedInput = false;
+              let focusedInputType = '';
+              let focusedInputLabel = '';
+              if (active && active !== document.body) {
+                const tag = (active.tagName || '').toLowerCase();
+                const t = (active.getAttribute && (active.getAttribute('type') || 'text').toLowerCase()) || 'text';
+                if ((tag === 'input' && !nonTextTypes.has(t)) || tag === 'textarea' || active.isContentEditable) {
+                  focusedInput = true;
+                  focusedInputType = kindOf(active);
+                  focusedInputLabel = String(
+                    active.getAttribute('placeholder') ||
+                    active.getAttribute('aria-label') ||
+                    active.getAttribute('name') ||
+                    ''
+                  ).slice(0, 80);
+                }
+              }
+              return { inputRects, focusedInput, focusedInputType, focusedInputLabel };
+            }"""
+        )
+        if isinstance(data, dict):
+            return data
+    except Exception:  # noqa: BLE001
+        pass
+    return {
+        "inputRects": [],
+        "focusedInput": False,
+        "focusedInputType": "",
+        "focusedInputLabel": "",
+    }
+
+
 def _snap_payload(page, context) -> dict[str, Any]:
     raw = page.screenshot(type="jpeg", quality=68, full_page=False)
     flags = _cookie_flags(context)
+    inputs_meta = _inspect_inputs(page)
     return {
         "ok": True,
         "image": "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii"),
@@ -67,6 +143,7 @@ def _snap_payload(page, context) -> dict[str, Any]:
         "width": VIEWPORT_W,
         "height": VIEWPORT_H,
         **flags,
+        **inputs_meta,
     }
 
 
@@ -244,6 +321,28 @@ def main(argv: list[str] | None = None) -> int:
                     dy = max(-1200, min(1200, int(req.get("dy", 300))))
                     cur.mouse.wheel(0, dy)
                     cur.wait_for_timeout(200)
+                    _emit(_snap_payload(_active_page(), context))
+                elif cmd == "fill_credentials":
+                    user_val = str(req.get("username") or "")[:200]
+                    pass_val = str(req.get("password") or "")[:200]
+                    if user_val:
+                        user_loc = cur.locator(
+                            'input[type="email"]:visible, input[name*="mail" i]:visible, '
+                            'input[name*="user" i]:visible, input[name*="login" i]:visible, '
+                            'input[type="text"]:visible'
+                        ).first
+                        if user_loc.count() > 0:
+                            user_loc.click()
+                            user_loc.fill("")
+                            cur.keyboard.type(user_val, delay=15)
+                    if pass_val:
+                        pass_loc = cur.locator('input[type="password"]:visible').first
+                        if pass_loc.count() > 0:
+                            pass_loc.click()
+                            pass_loc.fill("")
+                            cur.keyboard.type(pass_val, delay=15)
+                    cur.wait_for_timeout(250)
+                    _maybe_save_on_change()
                     _emit(_snap_payload(_active_page(), context))
                 elif cmd == "screenshot":
                     _maybe_save_on_change()
