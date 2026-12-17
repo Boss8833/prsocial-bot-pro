@@ -16,10 +16,8 @@ from typing import Any
 
 from .auth import _dismiss_ig_cookies, _robot_button, _robot_passed, _submit
 from .browser import (
-    CHROMIUM_CANDIDATES,
     DEFAULT_UA,
     _clear_stale_lock,
-    _pick_first_existing,
     find_chromium,
     proxy_options,
     save_cookies,
@@ -137,7 +135,7 @@ def _inspect_inputs(page) -> dict[str, Any]:
 
 
 def _snap_payload(page, context) -> dict[str, Any]:
-    raw = page.screenshot(type="jpeg", quality=50, full_page=False, animations="disabled")
+    raw = page.screenshot(type="jpeg", quality=45, full_page=False, animations="disabled")
     flags = _cookie_flags(context)
     inputs_meta = _inspect_inputs(page)
     return {
@@ -177,18 +175,25 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     bcfg = cfg.get("browser", {}) or {}
-    full_chrome = bcfg.get("executable_path") or _pick_first_existing(CHROMIUM_CANDIDATES)
-    fallback_chrome = find_chromium(headless=True)
-    common_args = [
+    executable = bcfg.get("executable_path") or find_chromium(headless=True)
+    launch_args = [
         "--no-sandbox",
         "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-software-rasterizer",
         "--disable-extensions",
         "--disable-background-networking",
         "--disable-sync",
         "--disable-default-apps",
         "--mute-audio",
-        "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,AudioServiceOutOfProcess",
-        "--js-flags=--max-old-space-size=160",
+        "--disable-remote-fonts",
+        "--disable-site-isolation-trials",
+        "--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,MediaRouter,OptimizationHints,AudioServiceOutOfProcess",
+        "--renderer-process-limit=1",
+        "--js-flags=--max-old-space-size=64",
+        "--disk-cache-size=1",
+        "--media-cache-size=1",
+        "--aggressive-cache-discard",
         "--disable-blink-features=AutomationControlled",
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",
@@ -198,19 +203,14 @@ def main(argv: list[str] | None = None) -> int:
         "--password-store=basic",
         "--no-zygote",
     ]
-    webgl_args = [
-        "--headless=new",
-        "--enable-webgl",
-        "--use-gl=angle",
-        "--use-angle=swiftshader",
-        "--enable-unsafe-swiftshader",
-    ]
 
     _clear_stale_lock(profile_dir)
     pw = sync_playwright().start()
-    launch_kwargs = dict(
+    context = pw.chromium.launch_persistent_context(
         user_data_dir=profile_dir,
         headless=True,
+        executable_path=executable,
+        args=launch_args,
         viewport={"width": VIEWPORT_W, "height": VIEWPORT_H},
         user_agent=bcfg.get("user_agent") or DEFAULT_UA,
         locale=bcfg.get("locale") or "ar",
@@ -218,22 +218,6 @@ def main(argv: list[str] | None = None) -> int:
         proxy=proxy_options(bcfg.get("proxy", "")),
         ignore_https_errors=True,
     )
-    try:
-        if full_chrome:
-            context = pw.chromium.launch_persistent_context(
-                executable_path=full_chrome,
-                args=common_args + webgl_args,
-                **launch_kwargs,
-            )
-        else:
-            raise RuntimeError("full chrome not found")
-    except Exception:  # noqa: BLE001
-        _clear_stale_lock(profile_dir)
-        context = pw.chromium.launch_persistent_context(
-            executable_path=fallback_chrome,
-            args=common_args + ["--disable-gpu", "--disable-software-rasterizer"],
-            **launch_kwargs,
-        )
     context.set_default_timeout(20000)
     _harden_remote(context)
 
@@ -241,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         req = route.request
         rtype = req.resource_type
         url = (req.url or "").lower()
-        if rtype in ("media", "texttrack", "manifest"):
+        if rtype in ("media", "font", "texttrack", "manifest"):
             return route.abort()
         if any(
             t in url
@@ -292,7 +276,13 @@ def main(argv: list[str] | None = None) -> int:
         nonlocal page
         try:
             new_page.wait_for_load_state("domcontentloaded", timeout=6000)
+            old_page = page
             page = new_page
+            if old_page and old_page != new_page and not old_page.is_closed():
+                try:
+                    old_page.close()
+                except Exception:  # noqa: BLE001
+                    pass
         except Exception:  # noqa: BLE001
             pass
 
@@ -326,11 +316,11 @@ def main(argv: list[str] | None = None) -> int:
         if target_name.startswith("instagram"):
             _dismiss_ig_cookies(cur)
 
-    stopping = False
+    class _StopSignal(BaseException):
+        pass
 
     def _handle_sig(_signum, _frame):
-        nonlocal stopping
-        stopping = True
+        raise _StopSignal()
 
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
@@ -344,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
 
         _emit({"ready": True, **_snap_payload(_active_page(), context)})
 
-        while not stopping:
+        while True:
             line = sys.stdin.readline()
             if not line:
                 break
@@ -445,6 +435,8 @@ def main(argv: list[str] | None = None) -> int:
                     _emit({"ok": False, "error": "unknown cmd"})
             except Exception as exc:  # noqa: BLE001
                 _emit({"ok": False, "error": str(exc)[:300]})
+    except _StopSignal:
+        pass
     finally:
         try:
             save_cookies(context, cookies_file)

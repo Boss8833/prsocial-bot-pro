@@ -32,4 +32,4 @@ ENV NODE_ENV=production \
 
 EXPOSE 3000
 
-CMD ["node", "--max-old-space-size=72", "--experimental-strip-types", "server.ts"]
+CMD ["node", "--max-old-space-size=56", "--experimental-strip-types", "server.ts"]

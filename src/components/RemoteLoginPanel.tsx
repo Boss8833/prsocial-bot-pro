@@ -95,12 +95,12 @@ export function RemoteLoginPanel({
   useEffect(() => {
     if (!remoteActive) return;
     const timer = setInterval(() => {
-      if (busyAction !== null || pollBusyRef.current) return;
+      if (document.hidden || busyAction !== null || pollBusyRef.current) return;
       pollBusyRef.current = true;
       void onRemoteAction({ cmd: "screenshot" }).finally(() => {
         pollBusyRef.current = false;
       });
-    }, 2500);
+    }, 3000);
     return () => {
       clearInterval(timer);
       if (followUpTimerRef.current) clearTimeout(followUpTimerRef.current);

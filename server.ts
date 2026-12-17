@@ -38,6 +38,7 @@ const supervisor: {
   desiredRunning: boolean;
   dryRun: boolean;
   child: ChildProcess | null;
+  spawning: boolean;
   pid: number | null;
   startedAt: number | null;
   restarts: number;
@@ -49,6 +50,7 @@ const supervisor: {
   desiredRunning: false,
   dryRun: false,
   child: null,
+  spawning: false,
   pid: null,
   startedAt: null,
   restarts: 0,
@@ -74,6 +76,7 @@ interface RemoteLoginSnapshot {
 
 const remoteLogin: {
   child: ChildProcess | null;
+  startLock: Promise<unknown> | null;
   snapshot: RemoteLoginSnapshot | null;
   lastError: string;
   idleTimer: NodeJS.Timeout | null;
@@ -82,6 +85,7 @@ const remoteLogin: {
   waiter: { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void; timer: NodeJS.Timeout } | null;
 } = {
   child: null,
+  startLock: null,
   snapshot: null,
   lastError: "",
   idleTimer: null,
@@ -445,6 +449,9 @@ function readLedgerSnapshot(): LedgerSnapshot {
     recent: [],
   };
   if (!fs.existsSync(LEDGER_PATH)) return empty;
+  if (remoteLogin.child) {
+    return cachedLedger ? cachedLedger.data : empty;
+  }
   const now = Date.now();
   try {
     const st = fs.statSync(LEDGER_PATH);
@@ -504,6 +511,113 @@ function readLogTail(maxLines = 150): string[] {
   }
 }
 
+function killProcessTree(proc: ChildProcess | null | undefined, signal: NodeJS.Signals = "SIGTERM"): void {
+  if (!proc) return;
+  const pid = proc.pid;
+  if (pid && pid > 0) {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // fallback to direct kill when not group leader
+    }
+  }
+  try {
+    proc.kill(signal);
+  } catch {
+    // ignore
+  }
+}
+
+function getDescendantPids(rootPid: number | null | undefined): Set<number> {
+  const keep = new Set<number>([process.pid]);
+  if (!rootPid || rootPid <= 0) return keep;
+  keep.add(rootPid);
+  try {
+    const childrenMap = new Map<number, number[]>();
+    for (const entry of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      try {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+        const rparen = stat.lastIndexOf(")");
+        if (rparen === -1) continue;
+        const fields = stat.slice(rparen + 2).split(" ");
+        const ppid = Number(fields[1]);
+        if (Number.isFinite(ppid)) {
+          const list = childrenMap.get(ppid) || [];
+          list.push(pid);
+          childrenMap.set(ppid, list);
+        }
+      } catch {
+        // ignore exited process
+      }
+    }
+    const queue = [rootPid];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const ch of childrenMap.get(cur) || []) {
+        if (!keep.has(ch)) {
+          keep.add(ch);
+          queue.push(ch);
+        }
+      }
+    }
+  } catch {
+    // non-Linux host
+  }
+  return keep;
+}
+
+async function reapOrphanBrowsers(): Promise<void> {
+  if (!fs.existsSync("/proc")) return;
+  const activeKeep = new Set<number>([
+    ...getDescendantPids(supervisor.child?.pid),
+    ...getDescendantPids(remoteLogin.child?.pid),
+  ]);
+  const targets: number[] = [];
+  try {
+    for (const entry of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (activeKeep.has(pid)) continue;
+      try {
+        const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
+        if (
+          cmdline.includes("chrome-headless-shell") ||
+          cmdline.includes("chrome-linux") ||
+          cmdline.includes("playwright/driver") ||
+          cmdline.includes("prbot.remote_login") ||
+          cmdline.includes("prbot.cli")
+        ) {
+          targets.push(pid);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    return;
+  }
+  if (targets.length === 0) return;
+  appendLogLine(`memory-guard: reaping ${targets.length} orphan browser/bot process(es)`);
+  for (const pid of targets) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // ignore
+    }
+  }
+  await new Promise((r) => setTimeout(r, 350));
+  for (const pid of targets) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // already exited
+    }
+  }
+}
+
 function clearStaleBrowserLock(): void {
   const browserLock = path.join(STATE_DIR, "browser", "SingletonLock");
   try {
@@ -515,15 +629,35 @@ function clearStaleBrowserLock(): void {
   }
 }
 
-function spawnBotCycle(): void {
+function readContainerMemoryMb(): number | null {
+  try {
+    for (const p of ["/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"]) {
+      if (fs.existsSync(p)) {
+        const raw = Number(fs.readFileSync(p, "utf8").trim());
+        if (Number.isFinite(raw) && raw > 0) {
+          return Math.round(raw / (1024 * 1024));
+        }
+      }
+    }
+  } catch {
+    // ignore non-cgroup environments
+  }
+  return null;
+}
+
+async function spawnBotCycle(): Promise<void> {
   if (!supervisor.desiredRunning) return;
-  if (supervisor.child) return;
+  if (supervisor.child || supervisor.spawning || remoteLogin.child || remoteLogin.startLock) return;
 
-  ensureDirsAndConfig();
-  clearStaleBrowserLock();
+  supervisor.spawning = true;
+  try {
+    ensureDirsAndConfig();
+    await reapOrphanBrowsers();
+    if (!supervisor.desiredRunning || supervisor.child || remoteLogin.child || remoteLogin.startLock) return;
+    clearStaleBrowserLock();
 
-  // Rotate Chromium cleanly every 12 tasks by default to keep RSS comfortably below 512MB
-  const cycleTasks = Math.max(0, Number(process.env.PRBOT_CYCLE_TASKS ?? 12) || 12);
+    // Rotate Chromium cleanly every 12 tasks by default to keep RSS comfortably below 512MB
+    const cycleTasks = Math.max(0, Number(process.env.PRBOT_CYCLE_TASKS ?? 12) || 12);
   const args = [
     "-m",
     "prbot.cli",
@@ -546,11 +680,13 @@ function spawnBotCycle(): void {
   appendLogLine(`=== ${new Date().toISOString()} supervisor: starting bot cycle (maxTasks=${cycleTasks}, dryRun=${supervisor.dryRun}) ===`);
   const child = spawn("python3", args, {
     cwd: BOT_DIR,
+    detached: true,
     env: {
       ...process.env,
       PYTHONPATH: BOT_SRC,
       PYTHONUNBUFFERED: "1",
-      NODE_OPTIONS: "--max-old-space-size=48",
+      PYTHONOPTIMIZE: "1",
+      NODE_OPTIONS: "--max-old-space-size=40",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -576,6 +712,7 @@ function spawnBotCycle(): void {
   });
 
   child.on("exit", (code, signal) => {
+    killProcessTree(child, "SIGKILL");
     supervisor.child = null;
     supervisor.pid = null;
     supervisor.lastExitCode = code;
@@ -595,10 +732,13 @@ function spawnBotCycle(): void {
       if (supervisor.restartTimer) clearTimeout(supervisor.restartTimer);
       supervisor.restartTimer = setTimeout(() => {
         supervisor.restartTimer = null;
-        spawnBotCycle();
+        void spawnBotCycle();
       }, delayMs);
     }
   });
+  } finally {
+    supervisor.spawning = false;
+  }
 }
 
 function startSupervisor(dryRun = false): void {
@@ -609,8 +749,8 @@ function startSupervisor(dryRun = false): void {
     clearTimeout(supervisor.restartTimer);
     supervisor.restartTimer = null;
   }
-  if (!supervisor.child) {
-    spawnBotCycle();
+  if (!supervisor.child && !supervisor.spawning) {
+    void spawnBotCycle();
   }
 }
 
@@ -624,20 +764,12 @@ function stopSupervisor(): void {
   if (supervisor.child) {
     const proc = supervisor.child;
     appendLogLine(`=== ${new Date().toISOString()} supervisor: stopping bot (SIGTERM) ===`);
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
+    killProcessTree(proc, "SIGTERM");
     setTimeout(() => {
       if (supervisor.child === proc) {
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
+        killProcessTree(proc, "SIGKILL");
       }
-    }, 5000);
+    }, 3500);
   }
 }
 
@@ -658,7 +790,7 @@ function resetRemoteIdleTimer(): void {
   if (remoteLogin.idleTimer) clearTimeout(remoteLogin.idleTimer);
   remoteLogin.idleTimer = setTimeout(() => {
     void stopRemoteLogin(true);
-  }, 600_000);
+  }, 240_000);
 }
 
 function clearRemoteIdleTimer(): void {
@@ -695,51 +827,48 @@ function sendRemoteCommand(payload: Record<string, unknown>, timeoutMs = 25_000)
 async function stopRemoteLogin(save = true): Promise<void> {
   clearRemoteIdleTimer();
   const proc = remoteLogin.child;
-  if (!proc) return;
+  if (!proc) {
+    remoteLogin.snapshot = null;
+    remoteLogin.stdoutBuf = "";
+    await reapOrphanBrowsers();
+    return;
+  }
   try {
     if (save && proc.stdin?.writable) {
-      await sendRemoteCommand({ cmd: "save_and_close" }, 5000).catch(() => {});
+      await sendRemoteCommand({ cmd: "save_and_close" }, 4500).catch(() => {});
     }
   } catch {
     // ignore
   }
   if (remoteLogin.child === proc) {
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-    const deadline = Date.now() + 3000;
+    killProcessTree(proc, "SIGTERM");
+    const deadline = Date.now() + 2500;
     while (remoteLogin.child === proc && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 100));
     }
     if (remoteLogin.child === proc) {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+      killProcessTree(proc, "SIGKILL");
       remoteLogin.child = null;
     }
   }
+  remoteLogin.snapshot = null;
+  remoteLogin.stdoutBuf = "";
+  await reapOrphanBrowsers();
   clearStaleBrowserLock();
 }
 
-async function waitForSupervisorExit(timeoutMs = 5500): Promise<void> {
+async function waitForSupervisorExit(timeoutMs = 4500): Promise<void> {
   stopSupervisor();
   const deadline = Date.now() + timeoutMs;
   while (supervisor.child && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 120));
   }
   if (supervisor.child) {
-    try {
-      supervisor.child.kill("SIGKILL");
-    } catch {
-      // ignore
-    }
+    killProcessTree(supervisor.child, "SIGKILL");
     supervisor.child = null;
     supervisor.pid = null;
   }
+  await reapOrphanBrowsers();
   clearStaleBrowserLock();
 }
 
@@ -762,25 +891,37 @@ function updateSnapshotFromPayload(res: Record<string, unknown>): void {
 }
 
 async function startRemoteLogin(target: string): Promise<Record<string, unknown>> {
+  while (remoteLogin.startLock) {
+    await remoteLogin.startLock.catch(() => {});
+  }
   const allowedTargets = new Set(["prsocial", "prsocial_login", "instagram", "instagram_login"]);
   const safeTarget = allowedTargets.has(target) ? target : "prsocial";
 
-  await stopRemoteLogin(true);
-  ensureDirsAndConfig();
-  clearStaleBrowserLock();
+  let unlock!: () => void;
+  remoteLogin.startLock = new Promise<void>((r) => {
+    unlock = r;
+  });
 
-  remoteLogin.lastError = "";
-  remoteLogin.stdoutBuf = "";
-  remoteLogin.snapshot = null;
+  try {
+    await stopRemoteLogin(true);
+    await reapOrphanBrowsers();
+    ensureDirsAndConfig();
+    clearStaleBrowserLock();
+
+    remoteLogin.lastError = "";
+    remoteLogin.stdoutBuf = "";
+    remoteLogin.snapshot = null;
 
   const args = ["-m", "prbot.remote_login", "--config", CONFIG_PATH, "--target", safeTarget];
   const proc = spawn("python3", args, {
     cwd: BOT_DIR,
+    detached: true,
     env: {
       ...process.env,
       PYTHONPATH: BOT_SRC,
       PYTHONUNBUFFERED: "1",
-      NODE_OPTIONS: "--max-old-space-size=48",
+      PYTHONOPTIMIZE: "1",
+      NODE_OPTIONS: "--max-old-space-size=40",
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -833,8 +974,11 @@ async function startRemoteLogin(target: string): Promise<Record<string, unknown>
   });
 
   proc.on("exit", (code) => {
+    killProcessTree(proc, "SIGKILL");
     if (remoteLogin.child === proc) {
       remoteLogin.child = null;
+      remoteLogin.snapshot = null;
+      remoteLogin.stdoutBuf = "";
     }
     clearRemoteIdleTimer();
     if (remoteLogin.waiter) {
@@ -846,16 +990,36 @@ async function startRemoteLogin(target: string): Promise<Record<string, unknown>
     appendLogLine(`remote-login: session closed (code=${code})`);
   });
 
-  resetRemoteIdleTimer();
-  return readyPromise;
+    resetRemoteIdleTimer();
+    return await readyPromise;
+  } finally {
+    remoteLogin.startLock = null;
+    unlock();
+  }
 }
 
-// Watchdog every 30s: restarts crashed processes AND force-recovers hung Playwright cycles (>6 min stale status)
+// Watchdog every 20s: keeps memory under Render's 512MB limit, reaps orphan browsers, restarts crashed cycles, and recovers hung jobs
 setInterval(() => {
+  void reapOrphanBrowsers();
+
+  const memMb = readContainerMemoryMb();
+  if (memMb !== null && memMb >= 455) {
+    appendLogLine(`memory-guard: container RSS high (${memMb}MB / 512MB)`);
+    if (supervisor.child && supervisor.desiredRunning && !remoteLogin.child) {
+      appendLogLine(`memory-guard: proactively rotating bot browser to prevent OOM (${memMb}MB)`);
+      killProcessTree(supervisor.child, "SIGTERM");
+      setTimeout(() => {
+        if (supervisor.child) killProcessTree(supervisor.child, "SIGKILL");
+      }, 2000);
+      return;
+    }
+  }
+
+  if (remoteLogin.child || remoteLogin.startLock) return;
   if (!supervisor.desiredRunning) return;
-  if (!supervisor.child && !supervisor.restartTimer) {
+  if (!supervisor.child && !supervisor.spawning && !supervisor.restartTimer) {
     appendLogLine(`supervisor watchdog: process missing while enabled, restarting`);
-    spawnBotCycle();
+    void spawnBotCycle();
     return;
   }
   if (supervisor.child && supervisor.startedAt && Date.now() - supervisor.startedAt > 150_000) {
@@ -863,19 +1027,14 @@ setInterval(() => {
       const mtimeMs = fs.existsSync(STATUS_PATH) ? fs.statSync(STATUS_PATH).mtimeMs : supervisor.startedAt;
       if (Date.now() - mtimeMs > 360_000) {
         appendLogLine(`supervisor hang-watchdog: status unchanged for >6m, killing hung process for clean restart`);
-        const hung = supervisor.child;
-        try {
-          hung.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
+        killProcessTree(supervisor.child, "SIGKILL");
         clearStaleBrowserLock();
       }
     } catch {
       // ignore stat errors
     }
   }
-}, 30_000);
+}, 20_000);
 
 // Optional self-keepalive ping when RENDER_EXTERNAL_URL / PRBOT_KEEPALIVE_URL / APP_URL is configured
 setInterval(() => {
@@ -951,6 +1110,7 @@ async function pollTelegramCommands(): Promise<void> {
         if (problems.length > 0) {
           await reply(`تعذر التشغيل: ${problems.join(" · ")}`);
         } else {
+          if (remoteLogin.child) await stopRemoteLogin(true);
           startSupervisor(false);
           await reply("تم تشغيل البوت في الخلفية 24/7.");
         }
@@ -959,6 +1119,7 @@ async function pollTelegramCommands(): Promise<void> {
         await reply("تم إيقاف البوت.");
       } else if (cmd === "/restart") {
         const wasDry = supervisor.dryRun;
+        if (remoteLogin.child) await stopRemoteLogin(true);
         stopSupervisor();
         setTimeout(() => startSupervisor(wasDry), 2500);
         await reply("جاري إعادة تشغيل دورة المتصفح...");
@@ -1143,7 +1304,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/cookies", (req, res) => {
+  app.post("/api/cookies", async (req, res) => {
     try {
       const { mode, sessionid, prToken, igSessionId, verify, cookies } = req.body as {
         mode?: string;
@@ -1213,17 +1374,46 @@ async function startServer() {
         let verifyOutput = "";
         let verifiedOk = true;
         if (verify && !supervisor.child) {
+          if (remoteLogin.child) {
+            await stopRemoteLogin(true);
+          }
+          await reapOrphanBrowsers();
           const cliArgs = ["-m", "prbot.cli", "--config", CONFIG_PATH, "set-tokens"];
           if (cleanPr) cliArgs.push("--pr", cleanPr);
           if (cleanIg) cliArgs.push("--ig", cleanIg);
-          const check = spawnSync("python3", cliArgs, {
-            cwd: BOT_DIR,
-            env: { ...process.env, PYTHONPATH: BOT_SRC, PYTHONUNBUFFERED: "1" },
-            encoding: "utf8",
-            timeout: 90_000,
+          const check = await new Promise<{ status: number | null; output: string }>((resolve) => {
+            const proc = spawn("python3", cliArgs, {
+              cwd: BOT_DIR,
+              detached: true,
+              env: {
+                ...process.env,
+                PYTHONPATH: BOT_SRC,
+                PYTHONUNBUFFERED: "1",
+                PYTHONOPTIMIZE: "1",
+                NODE_OPTIONS: "--max-old-space-size=40",
+              },
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+            let out = "";
+            const timer = setTimeout(() => {
+              killProcessTree(proc, "SIGKILL");
+              out += "\n[timeout after 90s]";
+            }, 90_000);
+            proc.stdout?.on("data", (d) => {
+              out += d.toString("utf8");
+            });
+            proc.stderr?.on("data", (d) => {
+              out += d.toString("utf8");
+            });
+            proc.on("close", (code) => {
+              clearTimeout(timer);
+              killProcessTree(proc, "SIGKILL");
+              resolve({ status: code, output: out.trim() });
+            });
           });
+          await reapOrphanBrowsers();
           verifiedOk = check.status === 0;
-          verifyOutput = `${check.stdout || ""}\n${check.stderr || ""}`.trim();
+          verifyOutput = check.output;
           appendLogLine(`dashboard: token verification result ok=${verifiedOk}`);
         }
 
@@ -1464,12 +1654,23 @@ async function startServer() {
     res.json({ ok: true, supervisor: getSupervisorState() });
   });
 
-  app.post("/api/action", (req, res) => {
+  app.post("/api/action", async (req, res) => {
     const cmd = String((req.body as { cmd?: string })?.cmd || "");
     const allowed = new Set(["doctor", "status", "account", "tasks", "resume", "reconcile", "login", "export-cookies", "import-cookies"]);
     if (!allowed.has(cmd)) {
       res.status(400).json({ error: "أمر غير مدعوم" });
       return;
+    }
+    const usesBrowser = new Set(["tasks", "resume", "reconcile", "login", "export-cookies", "import-cookies"]).has(cmd);
+    if (usesBrowser) {
+      if (supervisor.child) {
+        res.status(409).json({ error: "أوقف التشغيل المستمر أولاً قبل تشغيل أمر متصفح لتجنب استهلاك الذاكرة" });
+        return;
+      }
+      if (remoteLogin.child) {
+        await stopRemoteLogin(true);
+      }
+      await reapOrphanBrowsers();
     }
     ensureDirsAndConfig();
     if (cmd === "doctor") {
@@ -1481,15 +1682,18 @@ async function startServer() {
 
     const proc = spawn("python3", args, {
       cwd: BOT_DIR,
-      env: { ...process.env, PYTHONPATH: BOT_SRC, PYTHONUNBUFFERED: "1" },
+      detached: true,
+      env: {
+        ...process.env,
+        PYTHONPATH: BOT_SRC,
+        PYTHONUNBUFFERED: "1",
+        PYTHONOPTIMIZE: "1",
+        NODE_OPTIONS: "--max-old-space-size=40",
+      },
     });
     let output = "";
     const timer = setTimeout(() => {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+      killProcessTree(proc, "SIGKILL");
       output += "\n[timeout after 90s]";
     }, 90_000);
 
@@ -1501,30 +1705,36 @@ async function startServer() {
     });
     proc.on("close", (code) => {
       clearTimeout(timer);
+      killProcessTree(proc, "SIGKILL");
       res.json({ ok: code === 0, exitCode: code, output: output.trim() });
     });
   });
 
-  app.post("/api/tests/run", (req, res) => {
+  app.post("/api/tests/run", async (req, res) => {
     const testName = String((req.body as { test?: string })?.test || "test_e2e");
     const allowedTests = new Set(["test_e2e", "test_resume", "test_review", "test_blocked", "test_limit"]);
     if (!allowedTests.has(testName)) {
       res.status(400).json({ error: "اختبار غير معروف" });
       return;
     }
+    if (remoteLogin.child) {
+      await stopRemoteLogin(true);
+    }
     const started = Date.now();
     const testFile = path.join(BOT_DIR, "tests", `${testName}.py`);
     const proc = spawn("python3", [testFile], {
       cwd: BOT_DIR,
-      env: { ...process.env, PYTHONUNBUFFERED: "1" },
+      detached: true,
+      env: {
+        ...process.env,
+        PYTHONUNBUFFERED: "1",
+        PYTHONOPTIMIZE: "1",
+        NODE_OPTIONS: "--max-old-space-size=40",
+      },
     });
     let output = "";
     const timer = setTimeout(() => {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+      killProcessTree(proc, "SIGKILL");
       output += "\n[timeout]";
     }, 240_000);
 
@@ -1536,6 +1746,7 @@ async function startServer() {
     });
     proc.on("close", (code) => {
       clearTimeout(timer);
+      killProcessTree(proc, "SIGKILL");
       res.json({
         ok: code === 0,
         exitCode: code,
@@ -1565,7 +1776,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const httpServer = app.listen(PORT, "0.0.0.0", () => {
     console.log(`PR.SOCIAL Bot Console listening on http://0.0.0.0:${PORT}`);
     if (shouldAutoStart) {
       setTimeout(() => {
@@ -1580,6 +1791,24 @@ async function startServer() {
       }, 1500);
     }
   });
+
+  const gracefulShutdown = (sig: NodeJS.Signals) => {
+    appendLogLine(`server: received ${sig}, stopping child browsers cleanly`);
+    clearRemoteIdleTimer();
+    if (supervisor.restartTimer) {
+      clearTimeout(supervisor.restartTimer);
+      supervisor.restartTimer = null;
+    }
+    killProcessTree(remoteLogin.child, "SIGKILL");
+    killProcessTree(supervisor.child, "SIGKILL");
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+
+  process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+  process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 }
 
 startServer().catch((err) => {
