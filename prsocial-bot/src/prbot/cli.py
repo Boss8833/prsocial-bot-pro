@@ -327,19 +327,27 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "run":
             if not login_prsocial(page, ctx, notifier, state_dir):
                 return 1
-            tab = context.new_page()
-            try:
-                ig_ready = login_instagram(tab, ctx, notifier, state_dir)
-            except Exception as exc:  # noqa: BLE001
-                # a broken instagram page must never kill the run: the bot
-                # keeps an eye on the tasks and retries the session
-                log.warning("instagram is not ready (%s) - the bot keeps running and retries", exc)
-                ig_ready = False
-            if not ig_ready:
-                # the bot stays alive: it keeps an eye on the tasks the
-                # platform is reviewing and retries the session
-                log.warning("instagram is not ready - the bot keeps running and retries")
-            tab.close()
+            ig_cookies = context.cookies("https://www.instagram.com") or []
+            has_ig_sid = any(
+                str(c.get("name") or "") == "sessionid" and str(c.get("value") or "").strip()
+                for c in ig_cookies
+            )
+            if has_ig_sid:
+                log.info("instagram: sessionid cookie present - skipping heavy homepage preload")
+            else:
+                tab = context.new_page()
+                try:
+                    ig_ready = login_instagram(tab, ctx, notifier, state_dir)
+                except Exception as exc:  # noqa: BLE001
+                    # a broken instagram page must never kill the run: the bot
+                    # keeps an eye on the tasks and retries the session
+                    log.warning("instagram is not ready (%s) - the bot keeps running and retries", exc)
+                    ig_ready = False
+                if not ig_ready:
+                    # the bot stays alive: it keeps an eye on the tasks the
+                    # platform is reviewing and retries the session
+                    log.warning("instagram is not ready - the bot keeps running and retries")
+                tab.close()
             if args.dry_run:
                 ctx.data.setdefault("runner", {})["dry_run"] = True
             if args.verify_timeout:

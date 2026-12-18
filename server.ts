@@ -629,14 +629,51 @@ function clearStaleBrowserLock(): void {
   }
 }
 
-function readContainerMemoryMb(): number | null {
+function parseCgroupStatMap(statPath: string): Record<string, number> {
+  const out: Record<string, number> = {};
   try {
-    for (const p of ["/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"]) {
-      if (fs.existsSync(p)) {
-        const raw = Number(fs.readFileSync(p, "utf8").trim());
-        if (Number.isFinite(raw) && raw > 0) {
-          return Math.round(raw / (1024 * 1024));
-        }
+    const raw = fs.readFileSync(statPath, "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length >= 2) {
+        const val = Number(parts[1]);
+        if (Number.isFinite(val)) out[parts[0]] = val;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return out;
+}
+
+function readContainerMemoryMb(): { workingSetMb: number; anonMb: number } | null {
+  try {
+    // cgroup v2: working_set = memory.current - inactive_file (reclaimable page cache does NOT cause OOM)
+    if (fs.existsSync("/sys/fs/cgroup/memory.current")) {
+      const cur = Number(fs.readFileSync("/sys/fs/cgroup/memory.current", "utf8").trim());
+      if (Number.isFinite(cur) && cur > 0) {
+        const stats = parseCgroupStatMap("/sys/fs/cgroup/memory.stat");
+        const inactiveFile = Number(stats.inactive_file || 0);
+        const anon = Number(stats.anon || 0);
+        const wsBytes = Math.max(0, cur - inactiveFile);
+        return {
+          workingSetMb: Math.round(wsBytes / (1024 * 1024)),
+          anonMb: Math.round(anon / (1024 * 1024)),
+        };
+      }
+    }
+    // cgroup v1 fallback
+    if (fs.existsSync("/sys/fs/cgroup/memory/memory.usage_in_bytes")) {
+      const cur = Number(fs.readFileSync("/sys/fs/cgroup/memory/memory.usage_in_bytes", "utf8").trim());
+      if (Number.isFinite(cur) && cur > 0) {
+        const stats = parseCgroupStatMap("/sys/fs/cgroup/memory/memory.stat");
+        const inactiveFile = Number(stats.total_inactive_file ?? stats.inactive_file ?? 0);
+        const anon = Number(stats.total_rss ?? stats.rss ?? 0);
+        const wsBytes = Math.max(0, cur - inactiveFile);
+        return {
+          workingSetMb: Math.round(wsBytes / (1024 * 1024)),
+          anonMb: Math.round(anon / (1024 * 1024)),
+        };
       }
     }
   } catch {
@@ -644,6 +681,8 @@ function readContainerMemoryMb(): number | null {
   }
   return null;
 }
+
+let highMemoryStreak = 0;
 
 async function spawnBotCycle(): Promise<void> {
   if (!supervisor.desiredRunning) return;
@@ -1002,17 +1041,21 @@ async function startRemoteLogin(target: string): Promise<Record<string, unknown>
 setInterval(() => {
   void reapOrphanBrowsers();
 
-  const memMb = readContainerMemoryMb();
-  if (memMb !== null && memMb >= 455) {
-    appendLogLine(`memory-guard: container RSS high (${memMb}MB / 512MB)`);
-    if (supervisor.child && supervisor.desiredRunning && !remoteLogin.child) {
-      appendLogLine(`memory-guard: proactively rotating bot browser to prevent OOM (${memMb}MB)`);
+  const mem = readContainerMemoryMb();
+  if (mem !== null && mem.workingSetMb >= 472) {
+    highMemoryStreak += 1;
+    appendLogLine(`memory-guard: high working-set (${mem.workingSetMb}MB, anon=${mem.anonMb}MB / 512MB) [${highMemoryStreak}/2]`);
+    if (highMemoryStreak >= 2 && supervisor.child && supervisor.desiredRunning && !remoteLogin.child) {
+      highMemoryStreak = 0;
+      appendLogLine(`memory-guard: proactively rotating bot browser to prevent OOM (${mem.workingSetMb}MB)`);
       killProcessTree(supervisor.child, "SIGTERM");
       setTimeout(() => {
         if (supervisor.child) killProcessTree(supervisor.child, "SIGKILL");
       }, 2000);
       return;
     }
+  } else {
+    highMemoryStreak = 0;
   }
 
   if (remoteLogin.child || remoteLogin.startLock) return;
