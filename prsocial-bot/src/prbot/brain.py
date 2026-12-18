@@ -157,6 +157,25 @@ def _pick_tab(tabs: list[dict[str, Any]], want_st: str, label_re: str) -> dict[s
     return None
 
 
+def _wait_for_modal_change(page, target: str, want_verdict: bool = False, timeout_sec: float = 2.5) -> dict[str, Any]:
+    """Poll quickly until a modal verdict or verify button appears, avoiding fixed multi-second sleeps."""
+    deadline = time.time() + max(0.3, float(timeout_sec))
+    last = perceive(page, target)
+    while time.time() < deadline:
+        modal = last.get("modal") or {}
+        if want_verdict:
+            if modal_matches(modal, target) and modal.get("verdict") in ("submitted_review", "review", "paid", "rejected"):
+                return last
+        else:
+            if find_verify_for_target(last, target):
+                return last
+            if modal_matches(modal, target) and modal.get("verdict") in ("submitted_review", "review", "paid", "rejected"):
+                return last
+        page.wait_for_timeout(200)
+        last = perceive(page, target)
+    return last
+
+
 def try_verify_on_current_screen(page, target: str) -> dict[str, Any]:
     """Inspect current screen; click Verify if visible for target or click matching card first.
 
@@ -174,8 +193,7 @@ def try_verify_on_current_screen(page, target: str) -> dict[str, Any]:
     if hit:
         if click_hit(page, hit, once=True):
             log.info("brain: clicked 'verify my follow' on %s", state.get("path") or state.get("url"))
-            page.wait_for_timeout(900)
-            after = perceive(page, clean_target)
+            after = _wait_for_modal_change(page, clean_target, want_verdict=True, timeout_sec=2.0)
             return {"status": "confirmed", "verdict": (after.get("modal") or {}).get("verdict", ""), "state": after}
 
     # 2) Modal ALREADY shows final/review verdict for our target?
@@ -183,19 +201,17 @@ def try_verify_on_current_screen(page, target: str) -> dict[str, Any]:
     if modal_matches(modal, clean_target) and modal.get("verdict") in ("submitted_review", "review", "paid", "rejected"):
         return {"status": "already_verdict", "verdict": modal.get("verdict", ""), "state": state}
 
-    # 3) If page refreshed and shows 'مهمة قيد التنفيذ' banner with 'مواصلة' button (like 340_3eb9e3a0.jpg), click 'مواصلة'!
+    # 3) If page refreshed and shows 'مهمة قيد التنفيذ' banner with 'مواصلة' button, click 'مواصلة'!
     for cnt in (state.get("continue_buttons") or [])[:2]:
         log.info("brain: clicking 'مواصلة' banner (%s)", cnt.get("context", "")[:80])
         if not click_hit(page, cnt.get("hit", "")):
             continue
-        page.wait_for_timeout(600)
-        after = wait_settled(page, clean_target, timeout_sec=3.5, require_content=False)
+        after = _wait_for_modal_change(page, clean_target, want_verdict=False, timeout_sec=3.0)
         log.info("brain: after 'مواصلة' -> %s", after.get("summary"))
         hit2 = find_verify_for_target(after, clean_target)
         if hit2 and click_hit(page, hit2, once=True):
             log.info("brain: clicked 'verify my follow' after 'مواصلة' for @%s", clean_target)
-            page.wait_for_timeout(900)
-            final_s = perceive(page, clean_target)
+            final_s = _wait_for_modal_change(page, clean_target, want_verdict=True, timeout_sec=2.0)
             return {"status": "confirmed", "verdict": (final_s.get("modal") or {}).get("verdict", ""), "state": final_s}
         amodal = after.get("modal") or {}
         if modal_matches(amodal, clean_target) and amodal.get("verdict") in ("submitted_review", "review", "paid", "rejected"):
@@ -209,14 +225,12 @@ def try_verify_on_current_screen(page, target: str) -> dict[str, Any]:
         log.info("brain: clicking matching card/row for @%s (%s)", clean_target, tgt.get("text", "")[:70])
         if not click_hit(page, tgt.get("hit", "")):
             continue
-        page.wait_for_timeout(1400)
-        after = wait_settled(page, clean_target, timeout_sec=3.5, require_content=False)
+        after = _wait_for_modal_change(page, clean_target, want_verdict=False, timeout_sec=3.5)
         log.info("brain: after card click -> %s", after.get("summary"))
         hit2 = find_verify_for_target(after, clean_target)
         if hit2 and click_hit(page, hit2, once=True):
             log.info("brain: clicked 'verify my follow' after opening @%s", clean_target)
-            page.wait_for_timeout(2000)
-            final_s = perceive(page, clean_target)
+            final_s = _wait_for_modal_change(page, clean_target, want_verdict=True, timeout_sec=2.4)
             return {"status": "confirmed", "verdict": (final_s.get("modal") or {}).get("verdict", ""), "state": final_s}
         amodal = after.get("modal") or {}
         if modal_matches(amodal, clean_target) and amodal.get("verdict") in ("submitted_review", "review", "paid", "rejected"):
@@ -227,13 +241,11 @@ def try_verify_on_current_screen(page, target: str) -> dict[str, Any]:
         log.info("brain: clicking 'قيد التنفيذ' banner (%s)", act.get("text", "")[:70])
         if not click_hit(page, act.get("hit", "")):
             continue
-        page.wait_for_timeout(1400)
-        after = wait_settled(page, clean_target, timeout_sec=3.5, require_content=False)
+        after = _wait_for_modal_change(page, clean_target, want_verdict=False, timeout_sec=3.5)
         hit3 = find_verify_for_target(after, clean_target)
         if hit3 and click_hit(page, hit3, once=True):
             log.info("brain: clicked 'verify my follow' from active banner for @%s", clean_target)
-            page.wait_for_timeout(2000)
-            final_s = perceive(page, clean_target)
+            final_s = _wait_for_modal_change(page, clean_target, want_verdict=True, timeout_sec=2.4)
             return {"status": "confirmed", "verdict": (final_s.get("modal") or {}).get("verdict", ""), "state": final_s}
         amodal = after.get("modal") or {}
         if modal_matches(amodal, clean_target) and amodal.get("verdict") in ("submitted_review", "review", "paid", "rejected"):
@@ -242,17 +254,17 @@ def try_verify_on_current_screen(page, target: str) -> dict[str, Any]:
     return {"status": "not_here", "verdict": "", "state": state}
 
 
-def click_next_task(page) -> dict[str, Any]:
+def click_next_task(page, pre_state: dict[str, Any] | None = None) -> dict[str, Any]:
     """Click 'المهمة التالية' when visible in the review modal, returning the new screen state."""
-    state = perceive(page, "")
+    state = pre_state if pre_state is not None else perceive(page, "")
     nxt = (state.get("next_buttons") or [])
     if not nxt:
         return {"clicked": False, "state": state}
     if not click_hit(page, nxt[0].get("hit", "")):
         return {"clicked": False, "state": state}
     log.info("brain: clicked 'المهمة التالية' from modal")
-    page.wait_for_timeout(600)
-    after = wait_settled(page, "", timeout_sec=3.5, require_content=False)
+    page.wait_for_timeout(200)
+    after = wait_settled(page, "", timeout_sec=3.0, require_content=False)
     log.info("brain: after 'المهمة التالية' -> %s", after.get("summary"))
     return {"clicked": True, "state": after}
 
@@ -285,13 +297,12 @@ def inspect_my_tasks_and_confirm(page, target: str) -> dict[str, Any]:
         log.info("brain: inspecting active 'قيد التنفيذ' row (%s)", act.get("text", "")[:70])
         if not click_hit(page, act.get("hit", "")):
             continue
-        page.wait_for_timeout(1400)
-        after = wait_settled(page, clean_target, timeout_sec=3.0, require_content=False)
+        page.wait_for_timeout(300)
+        after = _wait_for_modal_change(page, clean_target, want_verdict=False, timeout_sec=3.0)
         hit = find_verify_for_target(after, clean_target)
         if hit and click_hit(page, hit, once=True):
             log.info("brain: clicked 'verify my follow' from active row")
-            page.wait_for_timeout(2000)
-            final_s = perceive(page, clean_target)
+            final_s = _wait_for_modal_change(page, clean_target, want_verdict=True, timeout_sec=2.4)
             return {"status": "confirmed", "verdict": (final_s.get("modal") or {}).get("verdict", ""), "state": final_s}
 
     # Check if the task already transitioned to review or paid tabs

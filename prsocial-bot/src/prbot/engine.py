@@ -44,6 +44,7 @@ class Engine:
         self.reason = ""
         self._refused = False
         self._fast_next_modal: Optional[dict[str, Any]] = None
+        self._last_review_state: Optional[dict[str, Any]] = None
         self._last_diagnosis = ""
         self._last_diagnosis_at = 0.0
         self._ig_page = None
@@ -89,10 +90,6 @@ class Engine:
         pg = self._ig_page
         self._ig_page = None
         if pg is not None:
-            try:
-                pg.goto("about:blank")
-            except Exception:  # noqa: BLE001
-                pass
             try:
                 if not pg.is_closed():
                     pg.close()
@@ -320,8 +317,15 @@ class Engine:
                     step=10,
                 )
 
-    def _instagram_action(self, task_type: str, follow_url: str, post_url: str, text: str = "") -> bool:
-        """Perform the action the task really asks for on the persistent Instagram tab."""
+    def _instagram_action(
+        self,
+        task_type: str,
+        follow_url: str,
+        post_url: str,
+        text: str = "",
+        preopened_page=None,
+    ) -> bool:
+        """Perform the action the task really asks for on the Instagram tab (reusing link popup when provided)."""
         timeout = int(self.runner.get("action_timeout_sec", 45))
         kind = (task_type or "").strip()
         blob = "%s %s" % (kind, text or "")
@@ -333,7 +337,20 @@ class Engine:
         log.info("instagram: plan follow=%s like=%s", wants_follow, wants_like)
         self._pace_instagram()
         ok = True
-        tab, is_dual = self._get_ig_tab()
+        reused_popup = False
+        tab = None
+        is_dual = False
+        if preopened_page is not None and preopened_page != self.prs.page:
+            try:
+                if not preopened_page.is_closed():
+                    tab = preopened_page
+                    self._ig_page = preopened_page
+                    is_dual = True
+                    reused_popup = True
+            except Exception:  # noqa: BLE001
+                tab = None
+        if tab is None:
+            tab, is_dual = self._get_ig_tab()
         if is_dual:
             try:
                 tab.bring_to_front()
@@ -342,17 +359,22 @@ class Engine:
         try:
             if wants_follow:
                 log.info("instagram: follow step for %s", follow_url)
-                ok = follow(tab, follow_url, self.ig_base, timeout_sec=timeout)
+                ok = follow(tab, follow_url, self.ig_base, timeout_sec=timeout, skip_goto=reused_popup)
                 if ok:
                     self._follow_times.append(time.time())
                     self._ig_streak += 1
                 else:
                     log.warning("follow step did not confirm for %s", follow_url)
                 if wants_like and ok:
-                    time.sleep(1.0)
+                    time.sleep(0.4)
             if ok and wants_like and post_url:
                 log.info("instagram: like step for %s", post_url)
-                ok = like_post(tab, post_url, timeout_sec=timeout) and ok
+                ok = like_post(
+                    tab,
+                    post_url,
+                    timeout_sec=timeout,
+                    skip_goto=(reused_popup and not wants_follow),
+                ) and ok
             elif ok and wants_like and follow_url:
                 ok = self._like_from_profile(tab, follow_url) and ok
             elif ok and wants_follow and self.runner.get("like_after_follow"):
@@ -538,6 +560,7 @@ class Engine:
         """Execute a single task. Returns the final status string."""
         started = time.time()
         self._refused = False
+        self._last_review_state = None
         target = (card.get("handles") or [""])[0]
         reward = 0.0
         try:
@@ -552,7 +575,7 @@ class Engine:
                     detail="the card of the task did not open",
                 )
                 return "skipped"
-            self.prs.page.wait_for_timeout(250 if modal_already_open else 400)
+            self.prs.page.wait_for_timeout(120 if modal_already_open else 200)
             picked = (card.get("handles") or [""])[0].lstrip("@")
 
             if (
@@ -623,7 +646,7 @@ class Engine:
                         or self.prs.task_blocked()
                     ):
                         break
-                    time.sleep(0.25)
+                    time.sleep(0.2)
 
                 if task_started:
                     if float(steps.get("remaining_n") or -1) == 0:
@@ -720,18 +743,24 @@ class Engine:
 
             follow_url = steps.get("follow_url") or ""
             post_url = steps.get("post_url") or ""
+            preopened_page = None
             if not follow_url and not post_url:
-                # The site may display only a truncated label (www.instagram.c...)
-                # with a clickable box/arrow (↗); click it to open/capture the URL.
-                opened = self.prs.open_task_link(self.context, target=target)
+                # Click truncated task link (↗) and keep the opened Instagram tab alive
+                # so follow/like executes straight on it without loading Instagram twice.
+                opened = self.prs.open_task_link(self.context, target=target, keep_popup=True)
                 follow_url = opened.get("follow_url") or follow_url
                 post_url = opened.get("post_url") or post_url
+                preopened_page = opened.get("page")
             if not follow_url and not post_url and target:
                 follow_url = "%s/%s/" % (self.ig_base, target)
 
             self.write_status("working", "جاري تنفيذ المهمة @%s على إنستجرام" % (target or "?"))
             action_ok = self._instagram_action(
-                steps.get("type", ""), follow_url, post_url, steps.get("text", "")
+                steps.get("type", ""),
+                follow_url,
+                post_url,
+                steps.get("text", ""),
+                preopened_page=preopened_page,
             )
 
             if not action_ok:
@@ -838,6 +867,7 @@ class Engine:
                                    duration_sec=time.time() - started)
             if status == "reviewing":
                 st_now = self.prs.perceive(target)
+                self._last_review_state = st_now
                 if st_now.get("next_buttons"):
                     return status
             self.prs.close_modal()
@@ -1394,17 +1424,17 @@ class Engine:
                 # counted as an error and the bot goes on with the next one
                 log.exception("the task %s hit an error: %s", self._last_target, exc)
                 status = "error"
-            # the platform rotates the session cookie while the bot works:
-            # keep the cookie file in sync so the next start is not dead
-            try:
-                from .browser import save_cookies
+            # Save rotated cookies every 4 tasks (and always on failure/end-of-cycle)
+            if status in ("error", "failed", "rejected", "rate_limited") or (done % 4 == 0):
+                try:
+                    from .browser import save_cookies
 
-                save_cookies(
-                    self.context,
-                    str(self.ctx.get("browser.cookies_file") or ""),
-                )
-            except Exception:  # noqa: BLE001
-                pass
+                    save_cookies(
+                        self.context,
+                        str(self.ctx.get("browser.cookies_file") or ""),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             if status == "follow_review_wait":
                 errors = 0
                 wait_sec = max(60, int(self.runner.get("follow_review_wait_sec", 300) or 300))
@@ -1516,15 +1546,18 @@ class Engine:
             if status in ("error", "failed", "rejected"):
                 self._need_cabinet_check = True
             self._trim_extra_tabs()
-            gc.collect()
+            if done % 3 == 0:
+                gc.collect()
             if status == "reviewing":
                 will_stop = (
                     (max_tasks and done >= max_tasks)
                     or (deadline and time.time() >= deadline)
                     or (target_balance and self.ledger.stats().get("earned", 0) >= target_balance)
                 )
+                cached_rev_state = self._last_review_state
+                self._last_review_state = None
                 if not will_stop and (done % 12 != 0):
-                    nxt_res = brain.click_next_task(self.prs.page)
+                    nxt_res = brain.click_next_task(self.prs.page, pre_state=cached_rev_state)
                     nxt_state = nxt_res.get("state") or {}
                     nxt_modal = nxt_state.get("modal") or {}
                     if nxt_res.get("clicked") and nxt_modal.get("open") and (nxt_modal.get("has_start") or nxt_modal.get("has_verify")):
@@ -1546,7 +1579,7 @@ class Engine:
                         self.prs.close_modal()
                 else:
                     self.prs.close_modal()
-                sleep_jitter(0.5, 1.2)
+                sleep_jitter(0.15, 0.35)
             elif status == "skipped":
                 self.prs.close_modal()
             else:

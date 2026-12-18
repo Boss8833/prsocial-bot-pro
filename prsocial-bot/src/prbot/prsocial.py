@@ -332,7 +332,7 @@ class PRSocial:
         If the task is already started (verify button or 'قيد التنفيذ' is
         visible), returns True without wasting time looking for 'بدء'.
         """
-        sleep_jitter(0.15, 0.35)
+        sleep_jitter(0.05, 0.12)
         if self.has_confirm_button():
             log.info("pr.social: verify button already visible, task already started")
             return True
@@ -397,7 +397,7 @@ class PRSocial:
                 log.warning("pr.social: the platform says another task is still running")
         log.info("pr.social: start button %s", "clicked" if clicked else "NOT found")
         if clicked:
-            self.page.wait_for_timeout(450)
+            self.page.wait_for_timeout(150)
         return clicked
 
     def read_steps(self, card_id: str = "") -> dict[str, Any]:
@@ -453,9 +453,14 @@ class PRSocial:
             "links": links,
         }
 
-    def open_task_link(self, context, target: str = "") -> dict[str, str]:
-        """Click the task link box / arrow (↗) inside the open panel to capture the real URL."""
-        out = {"follow_url": "", "post_url": ""}
+    def open_task_link(self, context, target: str = "", keep_popup: bool = False) -> dict[str, Any]:
+        """Click the task link box / arrow (↗) inside the open panel to capture the real URL.
+
+        When keep_popup=True and clicking opens a new Instagram tab, the live tab is
+        returned under 'page' so the caller can perform the follow/like directly without
+        closing it and reloading the exact same Instagram page a second time.
+        """
+        out: dict[str, Any] = {"follow_url": "", "post_url": "", "page": None}
         panel = ".ov-box, [class*='ov-'], [role='dialog'], div.tk, .modal, [class*='modal'], [class*='sheet'], [class*='drawer']"
         selectors = [
             f":is({panel}) :is(.lrow, .stp) a",
@@ -512,31 +517,41 @@ class PRSocial:
             before_url = self.page.url
             opened_url = ""
             popup = None
+            keep_this_popup = False
             try:
-                with context.expect_page(timeout=4500) as page_info:
-                    click_safe(candidate, timeout_ms=4500)
+                with context.expect_page(timeout=4000) as page_info:
+                    click_safe(candidate, timeout_ms=4000)
                 popup = page_info.value
-                try:
-                    popup.wait_for_load_state("domcontentloaded", timeout=8000)
-                except Exception:  # noqa: BLE001
-                    pass
-                opened_url = popup.url or ""
+                # Wait only until the popup resolves past about:blank / pr.social redirect
+                url_deadline = time.time() + 6.0
+                while time.time() < url_deadline:
+                    try:
+                        cur_u = popup.url or ""
+                    except Exception:  # noqa: BLE001
+                        break
+                    if cur_u and cur_u != "about:blank" and "pr.social" not in cur_u.lower():
+                        opened_url = cur_u
+                        break
+                    self.page.wait_for_timeout(150)
+                if not opened_url:
+                    try:
+                        popup.wait_for_load_state("domcontentloaded", timeout=4000)
+                        opened_url = popup.url or ""
+                    except Exception:  # noqa: BLE001
+                        pass
             except Exception:  # noqa: BLE001
-                self.page.wait_for_timeout(1000)
+                self.page.wait_for_timeout(450)
                 after_pages = [pg for pg in context.pages if pg not in before_pages]
                 if after_pages:
                     popup = after_pages[-1]
-                    opened_url = popup.url or ""
+                    try:
+                        opened_url = popup.url or ""
+                    except Exception:  # noqa: BLE001
+                        opened_url = ""
                 elif self.page.url != before_url:
                     opened_url = self.page.url or ""
                     try:
                         self.page.go_back(wait_until="domcontentloaded")
-                    except Exception:  # noqa: BLE001
-                        pass
-            finally:
-                if popup is not None and popup != self.page:
-                    try:
-                        popup.close()
                     except Exception:  # noqa: BLE001
                         pass
 
@@ -546,7 +561,25 @@ class PRSocial:
                     out["post_url"] = opened_url
                 else:
                     out["follow_url"] = opened_url
+                if keep_popup and popup is not None and popup != self.page:
+                    try:
+                        if not popup.is_closed():
+                            out["page"] = popup
+                            keep_this_popup = True
+                    except Exception:  # noqa: BLE001
+                        pass
+                if not keep_this_popup and popup is not None and popup != self.page:
+                    try:
+                        popup.close()
+                    except Exception:  # noqa: BLE001
+                        pass
                 return out
+
+            if popup is not None and popup != self.page:
+                try:
+                    popup.close()
+                except Exception:  # noqa: BLE001
+                    pass
         return out
 
     # ---------------- my-tasks (history + the task left in progress) ----------------
@@ -809,7 +842,7 @@ class PRSocial:
         if check_tasks_first and (self.base.lower() not in cur_url or "/tasks" not in cur_url):
             log.info("brain: returning to pr.social/tasks to look for @%s", clean_target)
             self._goto_retry(self.base + self.tasks_path)
-            self.page.wait_for_timeout(550)
+            self.page.wait_for_timeout(250)
             if "/login" in (self.page.url or ""):
                 raise RuntimeError("pr.social session expired (redirected to /login)")
             res_tasks = brain.try_verify_on_current_screen(self.page, clean_target)
@@ -989,7 +1022,7 @@ class PRSocial:
             return False
         if not click_safe(btn, timeout_ms=3000):
             return False
-        self.page.wait_for_timeout(350)
+        self.page.wait_for_timeout(180)
         deadline = time.time() + 1.8
         while time.time() < deadline:
             try:
@@ -997,7 +1030,7 @@ class PRSocial:
                     break
             except Exception:  # noqa: BLE001
                 break
-            self.page.wait_for_timeout(200)
+            self.page.wait_for_timeout(150)
         log.info("pr.social: moving straight to next task")
         return True
 
