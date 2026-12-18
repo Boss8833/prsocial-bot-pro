@@ -5,7 +5,7 @@ import { OperationsView } from "./components/OperationsView";
 import { SettingsView } from "./components/SettingsView";
 import { DiagnosticsView } from "./components/DiagnosticsView";
 import type { RemoteActionPayload } from "./components/RemoteLoginPanel";
-import { auth, signInWithGoogle, signOutUser } from "./firebase";
+import { auth, formatAuthError, resolveRedirectSignIn, signInWithGoogle, signOutUser } from "./firebase";
 import {
   loadCloudSnapshot,
   loadSessionVaultFromCloud,
@@ -74,6 +74,13 @@ export default function App() {
   }, [loadOverview, loadConfig]);
 
   useEffect(() => {
+    void resolveRedirectSignIn()
+      .then((u) => {
+        if (u) showNotice("ok", "تم ربط حسابك السحابي لحفظ الجلسات والسجل تلقائياً");
+      })
+      .catch((err) => {
+        showNotice("error", formatAuthError(err));
+      });
     const unsub = onAuthStateChanged(auth, (u) => {
       setUser(u);
       setAuthReady(true);
@@ -209,9 +216,11 @@ export default function App() {
     return overview;
   }, [overview, cloudStats, cloudRecent]);
 
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showNotice = (kind: "ok" | "error", text: string) => {
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
     setNotice({ kind, text });
-    setTimeout(() => setNotice(null), 5000);
+    noticeTimerRef.current = setTimeout(() => setNotice(null), kind === "error" ? 14_000 : 5_000);
   };
 
   const handleStart = async (dryRun: boolean) => {
@@ -403,10 +412,12 @@ export default function App() {
   const handleCloudSignIn = async () => {
     setBusyAction("auth");
     try {
-      await signInWithGoogle();
-      showNotice("ok", "تم ربط حسابك السحابي لحفظ السجل تلقائياً");
-    } catch {
-      showNotice("error", "تعذر تسجيل الدخول السحابي عبر Google");
+      const res = await signInWithGoogle();
+      if (res !== "redirect") {
+        showNotice("ok", "تم ربط حسابك السحابي لحفظ السجل تلقائياً");
+      }
+    } catch (err) {
+      showNotice("error", formatAuthError(err));
     } finally {
       setBusyAction(null);
     }
