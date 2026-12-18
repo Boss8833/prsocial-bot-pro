@@ -93,6 +93,49 @@ class PRSocial:
             else:
                 raise
 
+    def focus_open_window(self) -> bool:
+        """Anchor self.page to the already-open pr.social window (preferring /tasks) and bring it to front."""
+        base_low = self.base.lower()
+        try:
+            pages = [pg for pg in self.page.context.pages if not pg.is_closed()]
+        except Exception:  # noqa: BLE001
+            pages = [self.page] if self.page else []
+        best = None
+        best_score = -1
+        for pg in pages:
+            try:
+                url = (pg.url or "").lower()
+            except Exception:  # noqa: BLE001
+                continue
+            if base_low not in url:
+                continue
+            if "/login" in url or "/signin" in url:
+                score = 1
+            elif "/tasks" in url:
+                score = 5
+            elif "/my-tasks" in url:
+                score = 3
+            else:
+                score = 2
+            if pg == self.page:
+                score += 1  # tie-break in favor of the existing primary window
+            if score > best_score:
+                best_score = score
+                best = pg
+        if best is not None:
+            self.page = best
+            try:
+                self.page.bring_to_front()
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+        if self.page:
+            try:
+                self.page.bring_to_front()
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
     def perceive(self, target: str = "") -> dict[str, Any]:
         """Inspect what is currently visible on the pr.social screen."""
         return brain.perceive(self.page, target=target)
@@ -619,10 +662,19 @@ class PRSocial:
         return len([c for c in cards
                     if c.get("status_key") in ("in_progress", "review", "pending")])
 
-    def task_state(self, target: str) -> dict[str, Any]:
-        """Live state of one task, read from /my-tasks."""
-        self.open_my_tasks()
+    def task_state(self, target: str, allow_nav: bool = True) -> dict[str, Any]:
+        """Live state of one task: reads HTTP cabinet first so the open /tasks window is not disturbed."""
         wanted = (target or "").lower().lstrip("@")
+        fast = self.my_tasks_fast()
+        if fast is not None:
+            for card in fast.get("cards", []):
+                handle = str(card.get("handle") or "").lower().lstrip("@")
+                if handle and handle == wanted:
+                    return card
+            return {}
+        if not allow_nav:
+            return {}
+        self.open_my_tasks()
         for card in self.my_tasks().get("cards", []):
             handle = str(card.get("handle") or "").lower().lstrip("@")
             if handle and handle == wanted:
@@ -728,26 +780,33 @@ class PRSocial:
     def return_and_confirm(
         self, target: str, card_id: str = "", check_tasks_first: bool = True, sequence: list[str] | None = None
     ) -> dict[str, Any]:
-        """See the current state, find the active task on /tasks or /my-tasks, and click Verify.
+        """Keep the already-open pr.social window as primary, inspect it first, and click Verify.
 
         Returns:
           {'status': 'confirmed' | 'already_verdict' | 'not_found', 'verdict': str, 'state': dict}
         """
         clean_target = (target or "").strip().lstrip("@")
+        self.focus_open_window()
         cur_url = (self.page.url or "").lower()
 
-        # 0) If already sitting on a pr.social page (e.g. multi-tab mode), inspect screen first
-        if self.base.lower() in cur_url and ("/tasks" in cur_url or "/my-tasks" in cur_url):
-            res0 = brain.try_verify_on_current_screen(self.page, clean_target)
-            if res0["status"] != "not_here":
-                return res0
-            if brain.recover_with_ai(self.page, clean_target, goal="verify_task", sequence=(sequence or []) + ["check_current_tasks_modal"]):
-                res_ai0 = brain.try_verify_on_current_screen(self.page, clean_target)
-                if res_ai0["status"] != "not_here":
-                    return res_ai0
+        # 0) Keep the already-open pr.social window intact and check it first (no reload / no navigation away)
+        if self.base.lower() in cur_url and "/login" not in cur_url:
+            if "/tasks" in cur_url or "/my-tasks" in cur_url or brain.perceive(self.page, clean_target).get("modal", {}).get("open"):
+                res0 = brain.try_verify_on_current_screen(self.page, clean_target)
+                if res0["status"] != "not_here":
+                    return res0
+                if brain.recover_with_ai(
+                    self.page,
+                    clean_target,
+                    goal="verify_task",
+                    sequence=(sequence or []) + ["check_open_window_first"],
+                ):
+                    res_ai0 = brain.try_verify_on_current_screen(self.page, clean_target)
+                    if res_ai0["status"] != "not_here":
+                        return res_ai0
 
-        # 1) Check /tasks (where the human stays in video 339_a3c6662f.mp4)
-        if check_tasks_first and "/tasks" not in cur_url:
+        # 1) Navigate to /tasks ONLY when we aren't already sitting on /tasks
+        if check_tasks_first and (self.base.lower() not in cur_url or "/tasks" not in cur_url):
             log.info("brain: returning to pr.social/tasks to look for @%s", clean_target)
             self._goto_retry(self.base + self.tasks_path)
             self.page.wait_for_timeout(550)
@@ -757,7 +816,7 @@ class PRSocial:
             if res_tasks["status"] != "not_here":
                 return res_tasks
 
-        # 2) Open /my-tasks and inspect rows, panels, and filter tabs (قيد التنفيذ / قيد المراجعة / تم الدفع)
+        # 2) Fallback: open /my-tasks ONLY if the open /tasks window did not show the active task
         self.open_my_tasks()
         if clean_target:
             try:

@@ -359,10 +359,7 @@ class Engine:
                 self._like_from_profile(tab, follow_url)
         finally:
             if is_dual:
-                try:
-                    self.prs.page.bring_to_front()
-                except Exception:  # noqa: BLE001
-                    pass
+                self.prs.focus_open_window()
                 self._release_ig_tab()
         return ok
 
@@ -490,7 +487,7 @@ class Engine:
                     log.info("pr.social: task %s submitted for review (modal)", target)
                 if time.time() - reviewed_at >= grace:
                     try:
-                        state = self.prs.task_state(target)
+                        state = self.prs.task_state(target, allow_nav=False)
                     except Exception:  # noqa: BLE001
                         state = {}
                     key = str(state.get("status_key") or "")
@@ -502,9 +499,9 @@ class Engine:
                         return "rejected"
                     log.info("pr.social: task %s stays under review, moving on", target)
                     return "reviewing"
-            if time.time() - started >= max(3, grace) or not panel_open:
+            if (time.time() - started >= max(3, grace) and panel_open) or not panel_open:
                 try:
-                    state = self.prs.task_state(target)
+                    state = self.prs.task_state(target, allow_nav=not panel_open)
                 except Exception as exc:  # noqa: BLE001
                     log.debug("task state read failed: %s", exc)
                     state = {}
@@ -746,27 +743,30 @@ class Engine:
                     self.ledger.remember_failure(target, "unavailable profile", hard=True)
                 elif issue in ("not_found", "not_confirmed"):
                     self.ledger.remember_failure(target, issue, hard=False)
-                if not self._on_prsocial_task_ui():
+                self.prs.focus_open_window()
+                cancelled = False
+                try:
+                    cancelled = self.prs.cancel_task()
+                except Exception:  # noqa: BLE001
+                    cancelled = False
+                if not cancelled and not self._on_prsocial_task_ui():
                     try:
                         self.prs.open_my_tasks()
                         self.prs.select_task(target)
+                        self.prs.cancel_task()
                     except Exception:  # noqa: BLE001
                         pass
-                try:
-                    self.prs.page.bring_to_front()
-                    self.prs.cancel_task()
-                except Exception:  # noqa: BLE001
-                    pass
                 self.ledger.record(
                     "failed", network="instagram", action="follow+like", target=target,
                     reward=0.0, detail="instagram action failed (%s, verify skipped)" % (issue or "not confirmed"),
                     duration_sec=time.time() - started,
                 )
                 self.prs.close_modal()
-                try:
-                    self.prs.open_tasks()
-                except Exception:  # noqa: BLE001
-                    pass
+                if "/tasks" not in (self.prs.page.url or "").lower():
+                    try:
+                        self.prs.open_tasks()
+                    except Exception:  # noqa: BLE001
+                        pass
                 return "rate_limited" if issue == "rate_limited" else "failed"
 
             self.write_status("working", "تم تنفيذ المتابعة لـ @%s — جاري التحقق على PR.SOCIAL" % (target or "?"))
