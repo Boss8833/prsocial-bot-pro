@@ -84,6 +84,11 @@ DEFAULTS: dict[str, Any] = {
         # of open tasks.  The platform decides what is possible - if it
         # refuses a task the bot moves to the next one and tries again.
         "max_open_tasks": 0,
+        # batch task discovery settings: scan multiple cards at once into an
+        # in-memory queue and execute them sequentially without reloading /tasks
+        "batch_size": 20,
+        "batch_scrolls": 4,
+        "fetch_retries": 2,
     },
     "notify": {"telegram_token": "", "telegram_chat_id": ""},
 }

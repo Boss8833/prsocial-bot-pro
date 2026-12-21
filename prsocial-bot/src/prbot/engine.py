@@ -53,6 +53,9 @@ class Engine:
         self._last_reconcile_at = 0.0
         self._need_cabinet_check = True
         self._last_mytasks: dict[str, Any] = {}
+        self._task_batch: list[dict[str, Any]] = []
+        self._temp_skip: dict[str, float] = {}
+        self._dumped_empty = False
         # handles of the tasks the platform already holds (running or under
         # review) - they must not be picked from the list again
         self.busy_handles: set[str] = set()
@@ -224,11 +227,67 @@ class Engine:
         except Exception:  # noqa: BLE001
             return 0
 
+    def _skip_set(self) -> set[str]:
+        now = time.time()
+        expired = [k for k, until in self._temp_skip.items() if until <= now]
+        for k in expired:
+            del self._temp_skip[k]
+        return (
+            self.done_targets
+            | self.busy_handles
+            | self.ledger.suppressed_targets()
+            | set(self._temp_skip.keys())
+        )
+
+    def _mark_temp_skip(self, handles: list[str], cooldown_sec: float = 120.0) -> None:
+        until = time.time() + max(15.0, float(cooldown_sec))
+        for h in handles:
+            clean = str(h or "").strip().lower().lstrip("@")
+            if clean:
+                self._temp_skip[clean] = until
+
+    def _remove_from_batch(self, handle: str) -> None:
+        clean = str(handle or "").strip().lower().lstrip("@")
+        if not clean or not self._task_batch:
+            return
+        self._task_batch = [
+            c for c in self._task_batch
+            if str((c.get("handles") or [""])[0] or "").strip().lower().lstrip("@") != clean
+        ]
+
+    def _pop_batch_card(self, min_reward: float) -> Optional[dict[str, Any]]:
+        if not self._task_batch:
+            return None
+        skip = self._skip_set()
+        while self._task_batch:
+            cand = self._task_batch.pop(0)
+            handles = [str(h).lower().lstrip("@") for h in (cand.get("handles") or []) if h]
+            if not handles:
+                continue
+            if skip and all(h in skip for h in handles):
+                continue
+            if price_of(cand.get("price", "")) < min_reward:
+                continue
+            return cand
+        return None
+
     def _tasks_ready(self) -> bool:
-        """Is there a task on the list right now?"""
+        """True only when a fresh batch contains at least one eligible task."""
         try:
-            self.prs.open_tasks()
-            return bool(self.prs.list_cards())
+            self.prs.open_tasks(wait_cards=True, max_scrolls=0)
+            min_reward = float(self.runner.get("min_reward", 0.0) or 0.0)
+            batch_size = max(1, int(self.runner.get("batch_size", 20) or 20))
+            res = self.prs.fetch_task_batch(
+                min_reward=min_reward,
+                networks=self.runner.get("networks"),
+                skip_targets=self._skip_set(),
+                limit=batch_size,
+            )
+            cards = res.get("cards") or []
+            if cards:
+                self._task_batch = list(cards)
+                return True
+            return False
         except Exception:  # noqa: BLE001
             return False
 
@@ -617,6 +676,7 @@ class Engine:
                     log.warning("the platform holds the task back, another task is still open")
                     self._refused = False
                     self._need_cabinet_check = True
+                    self._task_batch = []
                     self.ledger.record(
                         "skipped", network="instagram", action="follow+like", target=picked,
                         reward=0.0, detail="the platform keeps one task at a time",
@@ -1173,6 +1233,7 @@ class Engine:
                     )
                     errors = 0
                     self._fast_next_modal = None
+                    self._task_batch = []
                     self._open_tasks_safe()
                     continue
                 self.stop_reason = "too many consecutive errors"
@@ -1191,6 +1252,8 @@ class Engine:
                 else:
                     card = fast_card
                     modal_open = True
+                    fh = (card.get("handles") or [""])[0]
+                    self._remove_from_batch(fh)
 
             if card is None:
                 # 0) If /tasks already displays an active 'مواصلة' task banner, resume it immediately
@@ -1218,7 +1281,7 @@ class Engine:
                 # 1) Reconcile reviewing tasks + inspect cabinet once per cycle (every 12 tasks or after issues)
                 cabinet_due = self._need_cabinet_check or (done > 0 and done % 12 == 0)
                 used_http_cabinet = False
-                if cabinet_due:
+                if cabinet_due and not self._task_batch:
                     self._last_mytasks = {}
                     try:
                         paid = self.reconcile_reviews(fast_http=True)
@@ -1373,11 +1436,50 @@ class Engine:
                             modal_open = True
 
                 if card is None:
-                    cards = self.prs.list_cards()
-                    skip_set = self.done_targets | self.busy_handles | self.ledger.suppressed_targets()
-                    card = self.prs.pick_card(
-                        cards, min_reward, self.runner.get("networks"), skip_set,
-                    )
+                    # 1) Pop next task straight from the in-memory batch queue (no reload!)
+                    card = self._pop_batch_card(min_reward)
+                    if card is not None:
+                        log.info(
+                            "engine: next from batch queue -> @%s (%s, remaining_in_batch=%d)",
+                            (card.get("handles") or [""])[0],
+                            card.get("price") or "?",
+                            len(self._task_batch),
+                        )
+
+                if card is None:
+                    # 2) Queue empty: fetch a full batch from /tasks (with retry if page loaded empty)
+                    batch_size = max(1, int(self.runner.get("batch_size", 20) or 20))
+                    fetch_retries = max(1, int(self.runner.get("fetch_retries", 2) or 2))
+                    skip_set = self._skip_set()
+                    batch_res: dict[str, Any] = {"cards": [], "stats": {"raw": 0, "eligible": 0}}
+                    for attempt in range(fetch_retries):
+                        if attempt > 0:
+                            log.info("engine: batch fetch retry %d/%d after reloading /tasks", attempt + 1, fetch_retries)
+                            if not self._open_tasks_safe():
+                                break
+                        batch_res = self.prs.fetch_task_batch(
+                            min_reward=min_reward,
+                            networks=self.runner.get("networks"),
+                            skip_targets=skip_set,
+                            limit=batch_size,
+                        )
+                        if batch_res.get("cards"):
+                            break
+                        if int((batch_res.get("stats") or {}).get("raw") or 0) > 0:
+                            # Raw cards exist on screen but were filtered out; don't waste retries reloading
+                            break
+                    fetched = batch_res.get("cards") or []
+                    if fetched:
+                        self._dumped_empty = False
+                        card = fetched[0]
+                        self._task_batch = list(fetched[1:])
+                        log.info(
+                            "engine: queued batch of %d task(s) (starting with @%s %s)",
+                            len(fetched),
+                            (card.get("handles") or [""])[0],
+                            card.get("price") or "?",
+                        )
+
                 if card is None:
                     # 1) the account is restricted? wait for the platform
                     note = self.prs.restriction()
@@ -1395,6 +1497,20 @@ class Engine:
                         self.write_status("restricted", note)
                         break
 
+                    # 2) Clear diagnostic once per idle streak when 0 eligible tasks were fetched
+                    diag = ""
+                    try:
+                        diag = self.prs.task_cards_diagnostic()
+                    except Exception:  # noqa: BLE001
+                        diag = ""
+                    if not self._dumped_empty:
+                        self._dumped_empty = True
+                        log.warning("engine: batch fetch found 0 eligible tasks | %s", diag)
+                        try:
+                            self.prs.dump("tasks_empty")
+                        except Exception:  # noqa: BLE001
+                            pass
+
                     # 3) no task right now: keep checking, the list refreshes all
                     #    the time and the bot must not give up on it
                     idle_rounds += 1
@@ -1410,7 +1526,7 @@ class Engine:
                         wait,
                         check=self._tasks_ready,
                         state="idle",
-                        reason="no task available right now",
+                        reason="لا توجد مهام متاحة حالياً — يعيد الفحص بالدفعة (%s)" % (diag[:90] if diag else "waiting"),
                         step=20,
                     )
                     continue
@@ -1509,11 +1625,25 @@ class Engine:
                 )
                 continue
 
-            if status in ("done", "completed", "reviewing", "error", "failed", "skipped"):
+            if status in ("follow_review_wait", "rate_limited"):
+                self._task_batch = []
+            if status in ("done", "completed", "reviewing"):
                 handles = [str(h).lower().lstrip("@") for h in (card.get("handles") or [])]
                 if self._last_target:
                     handles.append(self._last_target.lower().lstrip("@"))
                 self.done_targets.update(h for h in handles if h)
+                for h in handles:
+                    self._remove_from_batch(h)
+            elif status == "skipped":
+                handles = [str(h).lower().lstrip("@") for h in (card.get("handles") or [])]
+                if self._last_target:
+                    handles.append(self._last_target.lower().lstrip("@"))
+                self._mark_temp_skip(handles, cooldown_sec=120.0)
+            elif status in ("error", "failed"):
+                handles = [str(h).lower().lstrip("@") for h in (card.get("handles") or [])]
+                if self._last_target:
+                    handles.append(self._last_target.lower().lstrip("@"))
+                self._mark_temp_skip(handles, cooldown_sec=300.0)
             self._done = done
             self._errors = errors
             self.write_status(
@@ -1564,7 +1694,7 @@ class Engine:
                         nxt_steps = self.prs.read_steps()
                         nxt_handle = str(nxt_steps.get("target") or nxt_modal.get("handle") or "").lstrip("@")
                         nxt_reward = float(nxt_steps.get("reward") or 0.0)
-                        skip_set = self.done_targets | self.busy_handles | self.ledger.suppressed_targets()
+                        skip_set = self._skip_set()
                         if nxt_handle and nxt_handle.lower() not in skip_set and nxt_reward >= min_reward:
                             self._fast_next_modal = {
                                 "id": "",
@@ -1572,6 +1702,7 @@ class Engine:
                                 "price": "$%s" % nxt_reward,
                                 "network": "instagram",
                             }
+                            self._remove_from_batch(nxt_handle)
                             log.info("engine: next task @%s opened via 'المهمة التالية' ($%s)", nxt_handle, nxt_reward)
                         else:
                             self.prs.close_modal()

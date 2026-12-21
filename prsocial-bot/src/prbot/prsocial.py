@@ -81,6 +81,202 @@ class PRSocial:
         self.state_dir = state_dir
         self.base = str(ctx.get("prsocial.base_url", "https://pr.social")).rstrip("/")
         self.tasks_path = str(ctx.get("prsocial.tasks_path", "/tasks"))
+        self._captured_api_cards: list[dict[str, Any]] = []
+        self._listener_page = None
+        self._ensure_tasks_listener()
+
+    # ---------------- passive API capture (read-only) ----------------
+    @staticmethod
+    def _normalize_network(raw: str) -> str:
+        low = str(raw or "").lower()
+        if not low:
+            return ""
+        if "instagram" in low or any(w in low for w in ("إنستجرام", "انستجرام", "انستغرام", "إنستقرام", "انستقرام", "إنستا", "انستا")):
+            return "instagram"
+        m = re.search(r"(tiktok|twitter|telegram|youtube|facebook|threads|quora|reddit|likee|bluesky)", low)
+        return m.group(1) if m else ""
+
+    @classmethod
+    def _normalize_api_card(cls, item: dict[str, Any], idx: int) -> Optional[dict[str, Any]]:
+        if not isinstance(item, dict):
+            return None
+        # Skip items clearly belonging to personal completed/rejected history
+        raw_st = str(item.get("status_key") or item.get("status") or item.get("state") or "").lower()
+        if any(w in raw_st for w in ("paid", "approved", "completed", "done", "rejected", "cancelled", "canceled", "تم الدفع", "تم الرفض")):
+            status = "done"
+        elif any(w in raw_st for w in ("verifying", "checking", "جار التحقق")):
+            status = "verifying"
+        elif any(w in raw_st for w in ("in_progress", "running", "active_user", "قيد التنفيذ")):
+            status = "busy"
+        else:
+            status = "new"
+
+        raw_handle = (
+            item.get("handle")
+            or item.get("target")
+            or item.get("target_username")
+            or item.get("username")
+            or item.get("account")
+            or ""
+        )
+        handle = str(raw_handle).strip().lstrip("@")
+        if not handle:
+            for url_key in ("url", "link", "follow_url", "target_url", "profile_url", "post_url"):
+                uval = str(item.get(url_key) or "")
+                m = re.search(r"instagram\.com/(?:@)?([A-Za-z0-9._]{2,40})", uval, re.I)
+                if m and m.group(1).lower() not in ("p", "reel", "tv", "reels", "explore", "stories"):
+                    handle = m.group(1)
+                    break
+        if not handle or len(handle) < 2:
+            return None
+
+        title = str(item.get("title") or item.get("type") or item.get("action") or item.get("name") or "").strip()
+        net = cls._normalize_network(
+            str(item.get("network") or item.get("platform") or item.get("service") or title)
+        )
+        if not net:
+            blob_url = " ".join(str(item.get(k) or "") for k in ("url", "link", "follow_url", "target_url", "post_url"))
+            if "instagram.com" in blob_url.lower():
+                net = "instagram"
+        if not net:
+            return None
+
+        raw_price = item.get("price") if item.get("price") is not None else item.get("reward")
+        if raw_price is None:
+            raw_price = item.get("payout") or item.get("amount") or ""
+        if isinstance(raw_price, (int, float)):
+            price_str = "$%s" % raw_price
+        else:
+            price_str = str(raw_price).strip()
+            if price_str and not price_str.startswith("$") and re.match(r"^\d", price_str):
+                price_str = "$" + price_str
+
+        rem_raw = item.get("remaining")
+        if rem_raw is None:
+            rem_raw = item.get("slots_left")
+        if rem_raw is None:
+            rem_raw = item.get("available_slots")
+        if rem_raw is None:
+            rem_raw = item.get("left")
+        try:
+            remaining = int(rem_raw) if rem_raw is not None and str(rem_raw).strip() != "" else -1
+        except (TypeError, ValueError):
+            remaining = -1
+
+        row_id = str(item.get("id") or item.get("task_id") or item.get("campaign_id") or "")
+        return {
+            "id": "api_%d" % idx,
+            "row_id": row_id,
+            "price": price_str,
+            "handles": [handle],
+            "title": title or ("متابعة على Instagram" if net == "instagram" else net),
+            "status": status,
+            "network": net,
+            "remaining": remaining,
+            "snippet": (title + " @" + handle + " " + price_str)[:180],
+            "_source": "api",
+        }
+
+    @classmethod
+    def _extract_cards_from_payload(cls, payload: Any) -> list[dict[str, Any]]:
+        raw_list = None
+        if isinstance(payload, list):
+            raw_list = payload
+        elif isinstance(payload, dict):
+            for key in ("tasks", "cards", "items", "campaigns", "jobs", "available", "data"):
+                val = payload.get(key)
+                if isinstance(val, list):
+                    raw_list = val
+                    break
+                if isinstance(val, dict):
+                    for sub in ("tasks", "cards", "items", "campaigns", "list"):
+                        if isinstance(val.get(sub), list):
+                            raw_list = val[sub]
+                            break
+                    if raw_list is not None:
+                        break
+        if not raw_list:
+            return []
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_list[:100]):
+            card = cls._normalize_api_card(item, idx)
+            if card:
+                out.append(card)
+        return out
+
+    def _ensure_tasks_listener(self) -> None:
+        pg = self.page
+        if pg is None or pg is self._listener_page or not hasattr(pg, "on"):
+            return
+        self._listener_page = pg
+
+        def _on_response(resp) -> None:
+            try:
+                url = (getattr(resp, "url", "") or "").lower()
+                if self.base.lower() not in url:
+                    return
+                if not any(k in url for k in ("/api/task", "/api/campaign", "/api/job", "/api/available")):
+                    return
+                if any(bad in url for bad in ("/my-tasks", "/my", "/history", "/verify", "/start", "/cancel", "/apicheck")):
+                    return
+                if not getattr(resp, "ok", False):
+                    return
+                headers = getattr(resp, "headers", None) or {}
+                ctype = str(headers.get("content-type") or "").lower()
+                if "json" not in ctype:
+                    return
+                payload = resp.json()
+                parsed = self._extract_cards_from_payload(payload)
+                if not parsed:
+                    return
+                existing = {
+                    str((c.get("handles") or [""])[0]).lower()
+                    for c in self._captured_api_cards
+                }
+                added = 0
+                for c in parsed:
+                    h = str((c.get("handles") or [""])[0]).lower()
+                    if h and h not in existing and len(self._captured_api_cards) < 120:
+                        existing.add(h)
+                        self._captured_api_cards.append(c)
+                        added += 1
+                if added:
+                    log.info("pr.social: captured %d task(s) from live API response (%s)", added, url.split("?")[0].split(self.base.lower())[-1])
+            except Exception:  # noqa: BLE001
+                pass
+
+        try:
+            pg.on("response", _on_response)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _probe_tasks_api(self) -> list[dict[str, Any]]:
+        """Best-effort read-only HTTP fetch of task list endpoints when DOM yields 0 cards."""
+        req = getattr(getattr(self.page, "context", None), "request", None)
+        if req is None:
+            return []
+        for endpoint in (
+            "/api/tasks?platform=instagram",
+            "/api/tasks",
+            "/api/tasks/available",
+            "/api/tasks/list",
+            "/api/campaigns",
+            "/api/jobs",
+        ):
+            try:
+                resp = req.get(self.base + endpoint, timeout=4500)
+                if not getattr(resp, "ok", False):
+                    continue
+                ctype = str((resp.headers or {}).get("content-type") or "").lower()
+                if "json" not in ctype:
+                    continue
+                parsed = self._extract_cards_from_payload(resp.json())
+                if parsed:
+                    log.info("pr.social: batch API probe (%s) returned %d task(s)", endpoint, len(parsed))
+                    return parsed
+            except Exception:  # noqa: BLE001
+                continue
+        return []
 
     # ---------------- navigation ----------------
     def _goto_retry(self, url: str) -> None:
@@ -144,25 +340,79 @@ class PRSocial:
         """Wait until loading spinners / 'جار التحميل' clear on the current page."""
         return brain.wait_settled(self.page, target=target, timeout_sec=timeout_sec, require_content=require_content)
 
-    def open_tasks(self) -> bool:
+    def _wait_for_cards_or_empty(self, timeout_sec: float = 10.0) -> int:
+        """Wait until task cards render on /tasks (or loading clears with no cards)."""
+        deadline = time.time() + max(1.0, float(timeout_sec))
+        saw_loading = False
+        settled_empty_at = 0.0
+        while time.time() < deadline:
+            try:
+                cards = self.page.evaluate(JS_MARK_CARDS) or []
+            except Exception:  # noqa: BLE001
+                cards = []
+            if cards:
+                return len(cards)
+            if self._captured_api_cards:
+                # Give SPA a brief beat to render the API response it just got
+                self.page.wait_for_timeout(350)
+                try:
+                    cards = self.page.evaluate(JS_MARK_CARDS) or []
+                except Exception:  # noqa: BLE001
+                    cards = []
+                if cards:
+                    return len(cards)
+            try:
+                body = re.sub(r"[\u200e\u200f\u2066-\u2069]", " ", self.page.inner_text("body") or "")
+            except Exception:  # noqa: BLE001
+                body = ""
+            is_loading = bool(re.search(r"(جار[\sٍ]?تحميل المهام|جاري تحميل المهام|جار[\sٍ]?التحميل|جاري التحميل|loading tasks)", body, re.I))
+            if is_loading:
+                saw_loading = True
+                settled_empty_at = 0.0
+            elif any(w in body for w in ("لا توجد مهام", "حسابك مقيّد", "الحد الأقصى", "وصلت إلى الحد", "no tasks available")):
+                return 0
+            else:
+                if not settled_empty_at:
+                    settled_empty_at = time.time()
+                # If we saw loading finish (or waited 3.5s on a settled page), stop waiting
+                grace = 1.6 if saw_loading else 3.5
+                if time.time() - settled_empty_at >= grace:
+                    return 0
+            self.page.wait_for_timeout(300)
+        return 0
+
+    def open_tasks(self, wait_cards: bool = True, max_scrolls: Optional[int] = None) -> bool:
+        self._ensure_tasks_listener()
+        self._captured_api_cards = []
         log.info("pr.social: opening tasks page")
         self._goto_retry(self.base + self.tasks_path)
-        self.page.wait_for_timeout(550)
-        if "/login" in self.page.url:
+        self.page.wait_for_timeout(650)
+        if "/login" in (self.page.url or ""):
             raise RuntimeError("pr.social session expired (redirected to /login)")
         self._select_network_filter()
-        self.wait_until_settled(timeout_sec=5.0, require_content=False)
-        rounds = 1 if self.ctx.get("browser.low_memory", True) else 3
+        if wait_cards:
+            found = self._wait_for_cards_or_empty(timeout_sec=11.0)
+            if not found:
+                # Filter chip may have mounted late on slow CPU — retry filter once
+                self._select_network_filter()
+                self._wait_for_cards_or_empty(timeout_sec=4.0)
+        else:
+            self.wait_until_settled(timeout_sec=5.0, require_content=False)
+        if max_scrolls is None:
+            default_scrolls = int(self.ctx.get("runner.batch_scrolls", 4) or 4)
+            rounds = min(default_scrolls, 3) if self.ctx.get("browser.low_memory", True) else default_scrolls
+        else:
+            rounds = max(0, int(max_scrolls))
         self._scroll_tasks(rounds=rounds)
         try:
             self.page.evaluate("window.scrollTo(0, 0)")
-            self.page.wait_for_timeout(300)
+            self.page.wait_for_timeout(200)
         except Exception:  # noqa: BLE001
             pass
         return True
 
     def _select_network_filter(self) -> None:
-        """Click the Instagram filter chip on /tasks just like in the video."""
+        """Click the Instagram filter chip on /tasks (English or Arabic labels)."""
         wanted = [str(n).strip() for n in (self.ctx.get("runner.networks") or ["instagram"]) if n]
         if len(wanted) != 1 or wanted[0].lower() != "instagram":
             return
@@ -173,75 +423,248 @@ class PRSocial:
                     Spec("css", '[data-platform="instagram"], [data-pl="ig"], [data-p="instagram"]'),
                     Spec("css", 'button[aria-label*="instagram" i], button:has(.ig)'),
                     Spec("css", 'button:has-text("Instagram")'),
-                    Spec("role", "button", name=re.compile(r"^\s*instagram(\s*\d+)?\s*$", re.I)),
+                    Spec("role", "button", name=re.compile(r"^\s*(instagram|إنستجرام|انستجرام|انستغرام|إنستقرام|انستقرام)(\s*[\d,]+)?\s*$", re.I)),
                 ],
-                timeout_ms=2200,
+                timeout_ms=2500,
             )
             if btn is not None and click_safe(btn, timeout_ms=3000):
-                sleep_jitter(0.3, 0.6)
-                for _ in range(8):
+                sleep_jitter(0.25, 0.5)
+                for _ in range(10):
                     try:
                         txt = self.page.inner_text("body") or ""
                         if "جار تحميل المهام" not in txt and "جاري تحميل المهام" not in txt:
                             break
                     except Exception:  # noqa: BLE001
                         break
-                    self.page.wait_for_timeout(300)
+                    self.page.wait_for_timeout(280)
                 log.info("pr.social: selected Instagram filter tab")
         except Exception:  # noqa: BLE001
             pass
 
-    def _scroll_tasks(self, rounds: int = 1) -> None:
-        """Scroll the task list so the campaigns that load later come too."""
+    def _scroll_tasks(self, rounds: int = 3) -> None:
+        """Scroll the task list across multiple rounds, stopping early when count stops growing."""
+        prev_count = -1
+        stagnant = 0
         for _ in range(max(0, int(rounds))):
             try:
-                self.page.mouse.wheel(0, 900)
-                sleep_jitter(0.4, 0.7)
+                cur_count = len(self.page.evaluate(JS_MARK_CARDS) or [])
+                if cur_count == prev_count and cur_count >= 0:
+                    stagnant += 1
+                    if stagnant >= 1 and cur_count > 0:
+                        break
+                    if stagnant >= 2:
+                        break
+                else:
+                    stagnant = 0
+                prev_count = cur_count
+                self.page.evaluate("window.scrollBy(0, Math.max(700, window.innerHeight || 800))")
+                sleep_jitter(0.3, 0.55)
             except Exception as exc:  # noqa: BLE001
                 log.debug("the scroll of the task list failed: %s", exc)
                 return
 
-    # ---------------- task discovery ----------------
+    # ---------------- task discovery (single + batch) ----------------
     def list_cards(self) -> list[dict[str, Any]]:
-        cards = self.page.evaluate(JS_MARK_CARDS) or []
+        try:
+            cards = self.page.evaluate(JS_MARK_CARDS) or []
+        except Exception as exc:  # noqa: BLE001
+            log.debug("list_cards evaluate failed: %s", exc)
+            cards = []
         log.info("pr.social: %d task cards on screen", len(cards))
         return cards
 
-    def pick_card(self, cards: list[dict[str, Any]], min_reward: float = 0.0,
-                  networks: Optional[list[str]] = None,
-                  skip_targets: Optional[set] = None) -> Optional[dict[str, Any]]:
+    def _filter_and_sort_cards(
+        self,
+        cards: list[dict[str, Any]],
+        min_reward: float = 0.0,
+        networks: Optional[list[str]] = None,
+        skip_targets: Optional[set] = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, int]]:
         wanted = [str(n).lower() for n in (networks or ["instagram"])]
-        skip = {str(s).lower().lstrip("@") for s in (skip_targets or set())}
+        skip = {str(s).lower().lstrip("@") for s in (skip_targets or set()) if s}
+        stats = {
+            "raw": len(cards),
+            "eligible": 0,
+            "skipped_status": 0,
+            "skipped_network": 0,
+            "skipped_reward": 0,
+            "skipped_booked": 0,
+            "skipped_handle": 0,
+            "skipped_skipset": 0,
+        }
         eligible: list[tuple[float, int, int, dict[str, Any]]] = []
+        seen_handles: set[str] = set()
         for idx, card in enumerate(cards):
             if card.get("status") in ("done", "busy", "verifying"):
+                stats["skipped_status"] += 1
                 continue
-            network = (card.get("network") or "").lower()
+            network = self._normalize_network(card.get("network") or "") or (card.get("network") or "").lower()
             if not network or not any(w in network for w in wanted):
+                stats["skipped_network"] += 1
                 continue
             reward = price_of(card.get("price", ""))
             if reward <= 0 or reward < min_reward:
+                stats["skipped_reward"] += 1
                 continue
-            # a task whose places are all booked cannot be started
             remaining = card.get("remaining", -1)
             try:
                 remaining = int(remaining)
             except (TypeError, ValueError):
                 remaining = -1
             if remaining == 0:
+                stats["skipped_booked"] += 1
                 continue
-            handles = [str(h).lower().lstrip("@") for h in (card.get("handles") or [])]
+            handles = [str(h).lower().lstrip("@") for h in (card.get("handles") or []) if h]
             if not handles:
+                stats["skipped_handle"] += 1
                 continue
             if skip and all(h in skip for h in handles):
+                stats["skipped_skipset"] += 1
                 continue
-            blob = (str(card.get("title") or "") + " " + str(card.get("text") or "")).lower()
+            primary = handles[0]
+            if primary in seen_handles:
+                continue
+            seen_handles.add(primary)
+            blob = (str(card.get("title") or "") + " " + str(card.get("snippet") or "") + " " + str(card.get("text") or "")).lower()
             is_single_follow = 0 if any(w in blob for w in ("إعجاب", "لايك", "like", "منشور")) else 1
             eligible.append((reward, is_single_follow, -idx, card))
-        if not eligible:
-            return None
         eligible.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-        return eligible[0][3]
+        stats["eligible"] = len(eligible)
+        return [item[3] for item in eligible], stats
+
+    def pick_card(self, cards: list[dict[str, Any]], min_reward: float = 0.0,
+                  networks: Optional[list[str]] = None,
+                  skip_targets: Optional[set] = None) -> Optional[dict[str, Any]]:
+        eligible, _stats = self._filter_and_sort_cards(cards, min_reward, networks, skip_targets)
+        return eligible[0] if eligible else None
+
+    def fetch_task_batch(
+        self,
+        min_reward: float = 0.0,
+        networks: Optional[list[str]] = None,
+        skip_targets: Optional[set] = None,
+        limit: int = 20,
+        max_scrolls: Optional[int] = None,
+        probe_api: bool = True,
+    ) -> dict[str, Any]:
+        """Collect a full batch of eligible task cards across DOM scrolls and captured/probed JSON APIs."""
+        self._ensure_tasks_listener()
+        merged: list[dict[str, Any]] = []
+        seen_handles: set[str] = set()
+        dom_total = 0
+        api_total = 0
+
+        def _merge(items: list[dict[str, Any]], src: str) -> int:
+            nonlocal dom_total, api_total
+            added = 0
+            for item in items:
+                handles = [str(h).lower().lstrip("@") for h in (item.get("handles") or []) if h]
+                key = handles[0] if handles else ""
+                if not key or key in seen_handles:
+                    continue
+                seen_handles.add(key)
+                if not item.get("_source"):
+                    item = dict(item, _source=src)
+                merged.append(item)
+                if src == "dom":
+                    dom_total += 1
+                else:
+                    api_total += 1
+                added += 1
+            return added
+
+        # Pass 1: current DOM snapshot
+        _merge(self.list_cards(), "dom")
+
+        # Pass 2: scroll across multiple rounds to pull the entire batch rendered lazily
+        if max_scrolls is None:
+            default_scrolls = int(self.ctx.get("runner.batch_scrolls", 4) or 4)
+            scroll_rounds = min(default_scrolls, 3) if self.ctx.get("browser.low_memory", True) else default_scrolls
+        else:
+            scroll_rounds = max(0, int(max_scrolls))
+        stagnant = 0
+        for _ in range(scroll_rounds):
+            if len(merged) >= max(limit * 2, 40):
+                break
+            try:
+                self.page.evaluate("window.scrollBy(0, Math.max(700, window.innerHeight || 800))")
+                sleep_jitter(0.28, 0.5)
+                round_cards = self.page.evaluate(JS_MARK_CARDS) or []
+            except Exception as exc:  # noqa: BLE001
+                log.debug("batch scroll failed: %s", exc)
+                break
+            added = _merge(round_cards, "dom")
+            if added == 0:
+                stagnant += 1
+                if stagnant >= 2 or (merged and stagnant >= 1):
+                    break
+            else:
+                stagnant = 0
+        if scroll_rounds > 0:
+            try:
+                self.page.evaluate("window.scrollTo(0, 0)")
+                self.page.wait_for_timeout(150)
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Pass 3: merge passively captured API task cards
+        if self._captured_api_cards:
+            _merge(self._captured_api_cards, "api")
+
+        # Pass 4: read-only API probe when DOM + passive capture returned nothing
+        if not merged and probe_api:
+            probed = self._probe_tasks_api()
+            if probed:
+                _merge(probed, "api")
+
+        eligible, stats = self._filter_and_sort_cards(merged, min_reward, networks, skip_targets)
+        batch = eligible[: max(1, int(limit or 20))]
+        source = "merged" if (dom_total and api_total) else ("api" if api_total else "dom")
+        log.info(
+            "pr.social: batch fetched source=%s raw=%d (dom=%d api=%d) eligible=%d queued=%d "
+            "[skip: status=%d net=%d reward=%d booked=%d seen=%d]",
+            source,
+            stats["raw"],
+            dom_total,
+            api_total,
+            stats["eligible"],
+            len(batch),
+            stats["skipped_status"],
+            stats["skipped_network"],
+            stats["skipped_reward"],
+            stats["skipped_booked"],
+            stats["skipped_skipset"],
+        )
+        return {"cards": batch, "stats": stats, "source": source, "raw_cards": merged}
+
+    def task_cards_diagnostic(self) -> str:
+        """Compact one-line diagnostic of /tasks when no eligible card is found."""
+        try:
+            url = str(self.page.url or "")
+        except Exception:  # noqa: BLE001
+            url = "?"
+        try:
+            raw_body = re.sub(r"[\u200e\u200f\u2066-\u2069]", " ", self.page.inner_text("body") or "")
+            snippet = normalize_space(raw_body)[:180]
+        except Exception:  # noqa: BLE001
+            snippet = ""
+        alerts = []
+        for label, rx in (
+            ("empty_notice", r"لا توجد مهام|no tasks"),
+            ("restricted", r"حسابك مقيّد"),
+            ("hourly_limit", r"الحد الأقصى|وصلت إلى الحد|تجاوزت الحد"),
+            ("follow_hold", r"جار[يٍ]?\s*التحقق\s*من\s*متابعاتك"),
+            ("other_running", r"مهمة أخرى قيد التنفيذ"),
+            ("loading", r"جار[\sٍ]?تحميل المهام|جاري تحميل المهام"),
+        ):
+            if re.search(rx, snippet, re.I):
+                alerts.append(label)
+        return "url=%s alerts=%s api_captured=%d body='%s'" % (
+            url,
+            ",".join(alerts) if alerts else "none",
+            len(self._captured_api_cards),
+            snippet[:120],
+        )
 
     def card_open(self, handle: str = "") -> bool:
         """True when the card of the task is really open.
@@ -258,36 +681,111 @@ class PRSocial:
             log.debug("panel check failed: %s", exc)
             return False
 
+    def _locate_card_by_handle(self, handle: str, row_id: str = "") -> list[Any]:
+        """Re-locate a queued batch card live on /tasks when data-prbot-card went stale."""
+        clean = (handle or "").strip().lower().lstrip("@")
+        out: list[Any] = []
+        if row_id:
+            try:
+                loc = self.page.locator("[data-id='%s'], [data-task-id='%s']" % (row_id, row_id)).first
+                if loc.count():
+                    out.append(loc)
+            except Exception:  # noqa: BLE001
+                pass
+        if clean:
+            try:
+                loc = self.page.locator("[data-prbot-handle='%s']" % clean).first
+                if loc.count():
+                    out.append(loc)
+            except Exception:  # noqa: BLE001
+                pass
+            if not out:
+                # Re-run marker script to tag newly rendered / scrolled cards
+                try:
+                    self.page.evaluate(JS_MARK_CARDS)
+                    loc = self.page.locator("[data-prbot-handle='%s']" % clean).first
+                    if loc.count():
+                        out.append(loc)
+                except Exception:  # noqa: BLE001
+                    pass
+            if not out:
+                try:
+                    # Fallback text lookup inside visible task cards or rows
+                    for sel in (".tk-item", ".tcard", "[data-action='open']", "button.trow"):
+                        cand = self.page.locator(sel).filter(has_text=re.compile(re.escape(clean), re.I)).first
+                        if cand.count():
+                            out.append(cand)
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
+        return out
+
     def open_card(self, card: dict[str, Any]) -> bool:
-        """Open the card of a task we picked from the list."""
-        title = self.page.locator("[data-prbot-card-title='%s']" % card["id"]).first
-        container = self.page.locator("[data-prbot-card='%s']" % card["id"]).first
-        candidates = []
-        if title.count():
-            candidates.append(title)
-        if container.count():
-            candidates.append(container)
+        """Open the card of a task (works for fresh DOM cards and queued batch cards)."""
+        card_id = str(card.get("id") or "")
+        handle = str((card.get("handles") or [""])[0] or "").lstrip("@")
+        row_id = str(card.get("row_id") or "")
+        is_api_card = str(card.get("_source") or "") == "api" or card_id.startswith("api_")
+        candidates: list[Any] = []
+
+        if card_id and not is_api_card:
+            try:
+                t_loc = self.page.locator("[data-prbot-card-title='%s']" % card_id).first
+                c_loc = self.page.locator("[data-prbot-card='%s']" % card_id).first
+                # Verify cached data-prbot-card still matches this batch handle
+                matches_handle = True
+                if handle and c_loc.count():
+                    tagged_h = (c_loc.get_attribute("data-prbot-handle") or "").lower()
+                    if tagged_h and tagged_h != handle.lower():
+                        matches_handle = False
+                if matches_handle:
+                    if t_loc.count():
+                        candidates.append(t_loc)
+                    if c_loc.count():
+                        candidates.append(c_loc)
+            except Exception:  # noqa: BLE001
+                pass
+
+        # If stale or sourced from API batch, locate live by handle / row_id
+        if not candidates:
+            candidates = self._locate_card_by_handle(handle, row_id)
+        if not candidates and handle:
+            # Scroll briefly to bring a batch card further down the list into view
+            for _ in range(3):
+                try:
+                    self.page.evaluate("window.scrollBy(0, Math.max(700, window.innerHeight || 800))")
+                    self.page.wait_for_timeout(250)
+                except Exception:  # noqa: BLE001
+                    break
+                candidates = self._locate_card_by_handle(handle, row_id)
+                if candidates:
+                    break
+
         if not candidates:
             price = card.get("price") or ""
-            if price:
+            if price and not handle:
                 alt = find_first(self.page, [Spec("text", price)], timeout_ms=4000)
                 if alt is not None and click_safe(alt):
-                    sleep_jitter(1.0, 1.8)
+                    sleep_jitter(0.5, 0.9)
                     return self.card_open()
             return False
 
         for target in candidates:
-            if click_safe(target, timeout_ms=8000):
-                sleep_jitter(0.35, 0.7)
+            try:
+                target.scroll_into_view_if_needed(timeout=4000)
+            except Exception:  # noqa: BLE001
+                pass
+            if click_safe(target, timeout_ms=6000):
+                sleep_jitter(0.25, 0.5)
                 if self.card_open():
                     return True
-        # Final fallback: trigger DOM click on the card container directly
-        try:
-            if container.count():
-                container.evaluate("el => el.click()")
-                sleep_jitter(0.5, 0.9)
-        except Exception:  # noqa: BLE001
-            pass
+        # Final fallback: trigger DOM click directly on the container
+        for target in candidates[-1:]:
+            try:
+                target.evaluate("el => el.click()")
+                sleep_jitter(0.35, 0.65)
+            except Exception:  # noqa: BLE001
+                pass
         return self.card_open()
 
     def _task_buttons(self, card_id: str = "") -> list[Any]:

@@ -64,7 +64,10 @@
     "follow_review_wait_sec": 300,
     "stop_when_no_tasks": false,
     "idle_poll_sec": 60,
-    "idle_max_sec": 180
+    "idle_max_sec": 180,
+    "batch_size": 20,
+    "batch_scrolls": 4,
+    "fetch_retries": 2
   },
   "notify": {
     "telegram_token": "",

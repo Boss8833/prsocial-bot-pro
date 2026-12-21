@@ -276,13 +276,24 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "tasks":
             if not login_prsocial(page, ctx, notifier, state_dir):
                 return 1
-            prs.open_tasks()
-            cards = prs.list_cards()
+            prs.open_tasks(wait_cards=True, max_scrolls=0)
+            res = prs.fetch_task_batch(
+                min_reward=float(ctx.get("runner.min_reward", 0.0) or 0.0),
+                networks=ctx.get("runner.networks"),
+                limit=max(1, int(args.limit or 20)),
+            )
+            cards = res.get("cards") or []
+            stats = res.get("stats") or {}
             for card in cards[: args.limit]:
                 print("%-9s %-9s %-10s %-20s %s" % (
                     card.get("status"), card.get("price"), card.get("network"),
                     (card.get("handles") or [""])[0], (card.get("snippet") or "")[:60]))
-            print("total visible: %d" % len(cards))
+            print(
+                "batch source=%s raw=%d eligible=%d shown=%d"
+                % (res.get("source"), stats.get("raw", 0), stats.get("eligible", 0), len(cards))
+            )
+            if not cards:
+                print("diagnostic  : %s" % prs.task_cards_diagnostic())
             return 0
 
         if args.cmd == "account":
