@@ -698,7 +698,7 @@ async function spawnBotCycle(): Promise<void> {
     // Rotate Chromium cleanly every 12 tasks by default to keep RSS comfortably below 512MB
     const cycleTasks = Math.max(0, Number(process.env.PRBOT_CYCLE_TASKS ?? 12) || 12);
   const useWorkerApi = Boolean((process.env.PR_SOCIAL_API_KEY || "").trim());
-  const workerMode = (process.env.PR_SOCIAL_MODE || "auto").trim();
+  const workerMode = (process.env.PR_SOCIAL_MODE || "batch").trim();
   const args = useWorkerApi
     ? [
         "run_worker.py",

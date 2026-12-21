@@ -13,7 +13,7 @@ services:
       - key: PR_SOCIAL_API_KEY
         sync: false
       - key: PR_SOCIAL_MODE
-        value: "auto"
+        value: "batch"
       - key: PRBOT_PR_TOKEN
         sync: false
       - key: PRBOT_IG_SESSIONID

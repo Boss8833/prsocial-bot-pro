@@ -5,8 +5,8 @@ direct PR.SOCIAL Worker API calls while reusing the existing Instagram executor
 (instagram.py) in a single low-memory browser tab.
 
 Designed for continuous uninterrupted uptime:
-  - Adaptive mode ('auto'): batch (/getOrders + /report) for multi-account fleets,
-    single (/getOrder + /check) for single-account precision.
+  - Batch-first pulling (/getOrders + /report) in both 'batch' and 'auto' modes
+    (including single-account setups); 'single' (/getOrder + /check) only when explicitly set.
   - Pre-flight /health + Redis readiness check before each cycle.
   - Automatic Instagram confirmation exam (/accounts/confirm?post=1).
   - Automatic Instagram pace checks (/accounts/limits) before pulling orders.
@@ -371,16 +371,20 @@ class WorkerEngine:
         assigned_at = time.time()
         completed_batch: list[dict[str, Any]] = []
 
-        for order in orders:
+        sid = int(service.get("service_id") or 0)
+        for idx, order in enumerate(orders, start=1):
             if self._stop_requested:
                 break
 
             oid = int(order.get("order_id") or order.get("id") or 0)
             url = str(order.get("url") or "")
-            acct = normalize_identity(str(order.get("account") or ""), "instagram")
+            raw_acct = str(order.get("account") or order.get("account_identity") or "")
+            acct = normalize_identity(raw_acct, "instagram")
             reward = float(order.get("reward") or service.get("reward") or 0.0)
             if not oid or not url or not acct:
                 continue
+
+            self._write_status("running", f"{mode_used} sid={sid} {idx}/{len(orders)} @{acct}")
 
             # Guard against expired 600s assignment TTL
             remaining = ttl - (time.time() - assigned_at)
@@ -483,24 +487,39 @@ class WorkerEngine:
                 if not candidates:
                     continue
 
-                # Adaptive mode: batch for multi-account fleets, single for 1-account precision
-                use_batch = self.mode == "batch" or (self.mode == "auto" and len(candidates) >= 2)
+                # Always pull in batch (/getOrders) for both 'batch' and 'auto' modes
+                # (including single-account setups); use /getOrder only when mode == 'single'.
+                use_batch = self.mode != "single"
 
                 if use_batch:
-                    count = min(200, len(candidates))
+                    raw_bs = os.environ.get("PR_SOCIAL_BATCH_SIZE") or self.runner.get("batch_size") or 10
+                    try:
+                        desired_batch = max(1, min(200, int(raw_bs)))
+                    except (TypeError, ValueError):
+                        desired_batch = 10
+                    count = min(200, max(len(candidates), desired_batch))
+                    if max_tasks > 0:
+                        left = max(1, max_tasks - (self._done + self._on_check))
+                        count = min(count, left)
+                    log.info("Pulling batch getOrders(sid=%s, action=%s, count=%d, accts=%d)", sid, action, count, len(candidates))
                     res = self.api.get_orders(sid, count=count)
                     err = res.get("error")
                     if err:
                         if err == "service_not_for_software":
                             self._disabled_services.add(sid)
-                        log.info("getOrders(sid=%s) -> %s (retry_after=%s)", sid, err, res.get("retry_after"))
+                        log.info("getOrders(sid=%s, count=%d) -> %s (retry_after=%s)", sid, count, err, res.get("retry_after"))
                         continue
-                    orders = res.get("orders") or []
+                    orders = res.get("orders")
+                    if not isinstance(orders, list):
+                        alt = res.get("response") or res.get("items") or res.get("data")
+                        orders = alt if isinstance(alt, list) else []
                     if orders:
                         did_work = True
+                        log.info("getOrders(sid=%s) returned %d order(s) (ttl=%ss)", sid, len(orders), res.get("ttl") or 600)
                         self._write_status("running", f"batch sid={sid} count={len(orders)}")
                         self._process_orders(service, orders, "batch", int(res.get("ttl") or 600))
                         break
+                    log.info("getOrders(sid=%s, count=%d) -> 0 orders (keys=%s)", sid, count, sorted(res.keys()))
                 else:
                     acct = candidates[0]
                     res = self.api.get_order(sid, acct)
@@ -527,7 +546,14 @@ class WorkerEngine:
                 break
 
             if not did_work:
-                self._write_status("idle", "بانتظار طلبات جديدة أو انتهاء فترات التهدئة")
+                log.info(
+                    "No batch orders fetched this round (services=%d ready_follow=%d ready_like=%d) — sleeping %.0fs",
+                    len(services),
+                    len(ready_map.get("follow", [])),
+                    len(ready_map.get("like", [])),
+                    min(idle_poll, 60.0),
+                )
+                self._write_status("idle", "بانتظار طلبات جديدة بالدفعة أو انتهاء فترات التهدئة")
                 time.sleep(min(idle_poll, 60.0))
 
         self._write_status("stopped", "تم الإيقاف بشكل آمن")

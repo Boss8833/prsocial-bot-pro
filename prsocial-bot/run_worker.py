@@ -25,7 +25,7 @@ from prbot.worker_engine import WorkerEngine  # noqa: E402
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run PR.SOCIAL bot via Public Worker API v1")
     parser.add_argument("--config", default="config.worker.json", help="Path to worker config JSON")
-    parser.add_argument("--mode", choices=["auto", "batch", "single"], default="auto", help="Order pulling mode")
+    parser.add_argument("--mode", choices=["auto", "batch", "single"], default="batch", help="Order pulling mode")
     parser.add_argument("--max-tasks", type=int, default=0, help="Stop after N settled/submitted tasks (0 = continuous)")
     parser.add_argument("--once", action="store_true", help="Run one cycle and exit")
     parser.add_argument("--dry-run", action="store_true", help="Simulate Instagram actions without modifying accounts")
