@@ -10,6 +10,10 @@ services:
         value: production
       - key: PRBOT_AUTO_START
         value: "true"
+      - key: PR_SOCIAL_API_KEY
+        sync: false
+      - key: PR_SOCIAL_MODE
+        value: "auto"
       - key: PRBOT_PR_TOKEN
         sync: false
       - key: PRBOT_IG_SESSIONID

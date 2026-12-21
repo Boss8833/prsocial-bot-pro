@@ -28,9 +28,14 @@ def main() -> int:
     parser.add_argument("--mode", choices=["auto", "batch", "single"], default="auto", help="Order pulling mode")
     parser.add_argument("--max-tasks", type=int, default=0, help="Stop after N settled/submitted tasks (0 = continuous)")
     parser.add_argument("--once", action="store_true", help="Run one cycle and exit")
+    parser.add_argument("--dry-run", action="store_true", help="Simulate Instagram actions without modifying accounts")
     args = parser.parse_args()
 
     ctx = load_config(args.config)
+    if args.dry_run:
+        if isinstance(getattr(ctx, "data", None), dict):
+            ctx.data.setdefault("runner", {})["dry_run"] = True
+
     state_dir = str(ctx.get("state_dir", "./state"))
     os.makedirs(state_dir, exist_ok=True)
     setup_logging(level=os.environ.get("LOG_LEVEL", "INFO"), logfile=os.path.join(state_dir, "worker.log"))
@@ -45,8 +50,16 @@ def main() -> int:
         program_header=os.environ.get("PR_SOCIAL_PROGRAM", "").strip() or None,
     )
     notifier = Notifier(
-        token=os.environ.get("TELEGRAM_TOKEN") or str(ctx.get("notify.telegram_token", "")),
-        chat_id=os.environ.get("TELEGRAM_CHAT_ID") or str(ctx.get("notify.telegram_chat_id", "")),
+        token=(
+            os.environ.get("PRBOT_TELEGRAM_TOKEN")
+            or os.environ.get("TELEGRAM_TOKEN")
+            or str(ctx.get("notify.telegram_token", ""))
+        ),
+        chat_id=(
+            os.environ.get("PRBOT_TELEGRAM_CHAT_ID")
+            or os.environ.get("TELEGRAM_CHAT_ID")
+            or str(ctx.get("notify.telegram_chat_id", ""))
+        ),
     )
     ledger = Ledger(os.path.join(state_dir, "ledger.db"))
 

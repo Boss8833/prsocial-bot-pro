@@ -155,6 +155,9 @@ class WorkerEngine:
         names: list[str] = []
         if isinstance(raw_list, list):
             names.extend(normalize_identity(str(x), "instagram") for x in raw_list if str(x).strip())
+        env_primary = normalize_identity(os.environ.get("PRBOT_IG_USERNAME", ""), "instagram")
+        if env_primary and env_primary not in names:
+            names.insert(0, env_primary)
         primary = normalize_identity(str(self.ctx.get("instagram.username", "")), "instagram")
         if primary and primary not in names:
             names.insert(0, primary)

@@ -697,26 +697,38 @@ async function spawnBotCycle(): Promise<void> {
 
     // Rotate Chromium cleanly every 12 tasks by default to keep RSS comfortably below 512MB
     const cycleTasks = Math.max(0, Number(process.env.PRBOT_CYCLE_TASKS ?? 12) || 12);
-  const args = [
-    "-m",
-    "prbot.cli",
-    "--config",
-    CONFIG_PATH,
-    "--log-level",
-    "INFO",
-    "run",
-    "--max-duration-min",
-    "0",
-    "--max-tasks",
-    String(cycleTasks),
-    "--verify-timeout",
-    "150",
-  ];
+  const useWorkerApi = Boolean((process.env.PR_SOCIAL_API_KEY || "").trim());
+  const workerMode = (process.env.PR_SOCIAL_MODE || "auto").trim();
+  const args = useWorkerApi
+    ? [
+        "run_worker.py",
+        "--config",
+        CONFIG_PATH,
+        "--mode",
+        workerMode,
+        "--max-tasks",
+        String(cycleTasks),
+      ]
+    : [
+        "-m",
+        "prbot.cli",
+        "--config",
+        CONFIG_PATH,
+        "--log-level",
+        "INFO",
+        "run",
+        "--max-duration-min",
+        "0",
+        "--max-tasks",
+        String(cycleTasks),
+        "--verify-timeout",
+        "150",
+      ];
   if (supervisor.dryRun) {
     args.push("--dry-run");
   }
 
-  appendLogLine(`=== ${new Date().toISOString()} supervisor: starting bot cycle (maxTasks=${cycleTasks}, dryRun=${supervisor.dryRun}) ===`);
+  appendLogLine(`=== ${new Date().toISOString()} supervisor: starting ${useWorkerApi ? "Worker API v1 (" + workerMode + ")" : "legacy browser"} cycle (maxTasks=${cycleTasks}, dryRun=${supervisor.dryRun}) ===`);
   const child = spawn("python3", args, {
     cwd: BOT_DIR,
     detached: true,
