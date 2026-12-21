@@ -1,0 +1,48 @@
+{
+  "state_dir": "./state",
+  "worker": {
+    "mode": "auto",
+    "accounts": [
+      "lasttt669"
+    ]
+  },
+  "browser": {
+    "headless": true,
+    "low_memory": true,
+    "single_tab": true,
+    "proxy": "",
+    "locale": "ar",
+    "timezone": "Africa/Cairo",
+    "viewport": {
+      "width": 960,
+      "height": 720
+    },
+    "cookies_file": "./state/cookies.json",
+    "seed_mode": "missing_only"
+  },
+  "instagram": {
+    "base_url": "https://www.instagram.com",
+    "username": "lasttt669",
+    "password": "",
+    "totp_secret": "",
+    "max_follows_per_hour": 30
+  },
+  "runner": {
+    "networks": ["instagram"],
+    "max_tasks": 0,
+    "min_reward": 0.0,
+    "delay_min_sec": 15,
+    "delay_max_sec": 22,
+    "action_timeout_sec": 45,
+    "ig_break_every": 15,
+    "ig_break_sec": 45,
+    "ig_rate_limit_cooldown_sec": 900,
+    "idle_poll_sec": 60,
+    "status_file": "status.json",
+    "dry_run": false
+  },
+  "notify": {
+    "telegram_token": "",
+    "telegram_chat_id": ""
+  }
+}
